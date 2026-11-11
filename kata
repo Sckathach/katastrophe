@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# kata — the one entry point: decides privilege, then execs a script in scripts/.
+#
+# INSTALL: ln -sfn "$PWD/kata" ~/.local/bin/kata
+# REPO_ROOT resolves through the symlink, so moving the checkout never breaks it.
+set -euo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)"
+export REPO_ROOT
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+kata — a local sandbox for running untrusted code (LLM agents, PyPI packages,
+model weights) in a throwaway qemu/KVM VM behind a TLS-terminating egress gate.
+
+  kata up [--profile NAME]   bridge + nft gate + mitmproxy      (once per boot)
+                             NAME is the egress policy: research (default;
+                             + HF/CUDA/pytorch) | swe | local (apt only).
+                             Inspect: python3 proxy/mitmproxy/allowlist.py
+  kata down                  tear it all back down (agent_isolate stays)
+  kata status [--rules]      is it working right now?  (never prompts; --rules
+                             dumps the effective nft chains, which needs root)
+  kata doctor [--gpu]        can this machine do it?   (may prompt)
+  kata test                  run the test suites
+
+  kata vm [opts]             boot the sandbox   ('kata vm --help' for flags)
+  kata ssh [cmd]             shell into the running session (any number)
+  kata build-base            build the guest image (NVIDIA driver included)
+  kata vol {new NAME|grow NAME SIZE|ls|rm NAME}  the agent home volumes
+
+  kata project {add|push|pull|list}    git interchange with the agent
+  kata git {up|down|status}            git daemon on the bridge
+  kata gpu-mode {status|host|sandbox|vbios}  which side owns the dGPU (reboot)
+
+Outside kata: utils/audit-egress.sh (run inside the guest).
+
+Never prefix with sudo: kata elevates the subcommands that need root itself,
+and refuses the ones that must stay unprivileged.
+EOF
+}
+
+# No global flags. Something that looks like one is usually a config value.
+[[ $# -gt 0 ]] || {
+  usage
+  exit 0
+}
+CMD="$1"
+shift
+case "$CMD" in -h | --help | help)
+  usage
+  exit 0
+  ;;
+esac
+# `kata vm -- --help`: the `--` means "the rest is the script's".
+if [[ "${1:-}" == "--" ]]; then shift; fi
+
+# --- privilege ------------------------------------------------------------
+#   root  kata wraps the script in sudo
+#   user  refused as root: git/project must own the repos they write,
+#         build-base would leave root-owned build dirs, ssh would use root's keys
+#   any   read-only enough to work either way
+# The scripts assert the same themselves; this table is the good error message.
+
+# The script's own subcommand: the first non-flag word (`web --quiet up`).
+subcmd_of() {
+  local a
+  for a in "$@"; do
+    case "$a" in -*) ;; *)
+      echo "$a"
+      return 0
+      ;;
+    esac
+  done
+  return 0
+}
+
+privilege() { # -> root | user | any
+  local sub
+  sub="$(subcmd_of "$@")"
+  case "$CMD" in
+  up | down) echo root ;;
+  # Asking for a password to answer "is it up" trains you to type it.
+  vm)
+    case " $* " in
+    *" --status "* | *" --help "* | *" -h "*) echo any ;;
+    *) echo root ;;
+    esac
+    ;;
+  ssh | git | project | build-base) echo user ;;
+  gpu-mode)
+    case "$sub" in host | sandbox | vbios) echo root ;; *) echo any ;; esac
+    ;;
+  vol)
+    case "$sub" in new | grow | rm) echo root ;; *) echo any ;; esac
+    ;;
+  *) echo any ;; # status, doctor, test
+  esac
+}
+
+PRIV="$(privilege "$@")"
+if [[ $EUID -eq 0 && "$PRIV" == user ]]; then
+  die "don't run 'kata ${CMD}' as root — drop the sudo; kata elevates what needs it"
+fi
+
+# Nothing crosses sudo through the environment. If that ever changes, use
+# `sudo env VAR=… script`, never `sudo -E`.
+run_script() {
+  local path="${REPO_ROOT}/scripts/$1"
+  shift
+  [[ -x "$path" ]] || die "missing script: ${path}"
+  if [[ "$PRIV" == root && $EUID -ne 0 ]]; then
+    exec sudo "$path" "$@"
+  fi
+  exec "$path" "$@"
+}
+
+case "$CMD" in
+up) run_script net-up.sh "$@" ;;
+down) run_script net-down.sh "$@" ;;
+status) run_script status.sh "$@" ;;
+doctor) run_script doctor.sh "$@" ;;
+vm) run_script vm.sh "$@" ;;
+ssh) run_script ssh.sh "$@" ;;
+vol) run_script vol.sh "$@" ;;
+gpu-mode) run_script gpu-mode.sh "$@" ;;
+project) run_script project.sh "$@" ;;
+git) run_script git-serve.sh "$@" ;;
+build-base) run_script build-base.sh "$@" ;;
+test) exec "${REPO_ROOT}/tests/run.sh" "$@" ;;
+*)
+  printf 'error: unknown subcommand: %s\n\n' "$CMD" >&2
+  usage >&2
+  exit 1
+  ;;
+esac

@@ -1,0 +1,40 @@
+# agent_isolate.nft — persistent skuid-based egress drop for the agent uid.
+#
+# Load-bearing outermost rule of the sandbox. MUST persist across reboots,
+# independent of any of the scripts in this repo. Install:
+#
+#     sudo cp nft/agent_isolate.nft      /etc/nftables.d/
+#     sudo cp nft/agent-isolate.service  /etc/systemd/system/
+#     sudo systemctl enable --now agent-isolate.service
+#
+# NOTE: a dedicated unit, NOT `systemctl enable nftables`. nftables.service
+# applies the whole of /etc/nftables.conf, which on a typical distro also
+# declares `table inet filter { policy drop }`. If something else is already
+# filtering (ufw, firewalld), you end up with two independent rulesets on the
+# same hook, and since `drop` is terminal across chains the effective policy
+# becomes their intersection — a good way to lose sshd or tailscale. This
+# table is in the `inet` family and every rule is qualified `meta skuid`, so
+# on its own it cannot collide with anything or affect a non-agent process.
+#
+# This table sits at priority -10, i.e. before `inet filter`. Only `drop` is
+# terminal across chains — an `accept` here just exits this chain, so later
+# chains at the same hook still apply.
+#
+# qemu (AGENT_UID after `-run-with user=`) is the only host process at this uid
+# and needs no network: the guest's traffic arrives over the tap with no skuid.
+# So the drop is total. A destination list cannot work: traffic to any of the
+# host's own addresses (10.201.0.1, 127.0.0.1) leaves via `lo`. Checked by
+# tests/guards.sh I1–I3.
+
+# Idempotency: plain `nft -f` on a file declaring an existing table APPENDS its
+# rules, so a second load would leave two copies of every drop. `destroy` (nft
+# >= 1.0.6, kernel >= 6.3) removes it if present and is a no-op if not, unlike
+# `delete` which errors.
+destroy table inet agent_isolate
+
+table inet agent_isolate {
+    chain output {
+        type filter hook output priority -10; policy accept;
+        meta skuid 1001 log prefix "agent-isolate-drop: " drop
+    }
+}
