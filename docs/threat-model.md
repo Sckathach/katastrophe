@@ -2,8 +2,8 @@
 
 What this sandbox defends against, what it accepts, and where the load-bearing
 controls are. This is the one document in the repo that is **not derivable from
-the code** — everything else worth knowing lives in script comments, the other
-notes in `docs/` or `tests/`.
+the code** — everything else worth knowing lives in script comments
+or `tests/`.
 
 Each threat has a **slug**, and code comments cite it as `(threat: base-poisoning)`.
 Slugs, not numbers, because a citation should tell you what it is without a
@@ -20,20 +20,15 @@ Legend: **L** likelihood · **I** impact · **S** status
 
 | Outer wall | qemu runs as | a *runtime escape* lands as | egress gate |
 | --- | --- | --- | --- |
-| KVM + IOMMU | the agent uid | **the agent uid**, not root | host nft, survives guest compromise |
+| KVM + IOMMU | the kata uid | **the kata uid**, not root | host nft, survives guest compromise |
 
 Guest-root inside the VM is **not** an escape — it stays behind KVM and touches
 nothing on the host. The middle column is where a *real* hypervisor escape puts
 the attacker.
 
-Two weaker runtimes were deleted in 2026-08: a rootless "appliance" (SLIRP + an
-in-guest gate, defeatable by guest root) and a rootless-podman GPU container
-(user namespaces — the weakest wall on offer). Removing them removed the two
-weakest boundaries in the project. See `docs/rejected.md`.
-
 ## The 2026-08 escape report
 
-[vm-escape-2026-08.md](vm-escape-2026-08.md) links the report:
+[vm-escape-2026-08.md](vm-escape-2026-08.md) summarises and links it:
 an agent escaping qemu/KVM on a developer laptop, three times, in about twelve
 hours. It is the first public account of the exact boundary this project is built
 on failing, and it is the reason several flags in `vm.sh` exist. Our reading:
@@ -44,14 +39,9 @@ on failing, and it is the reason several flags in `vm.sh` exist. Our reading:
 | **libslirp** (CVE-2026-9539 + an unmarked fix) | **structurally absent.** See `no-slirp` below. |
 | the 0-day chain | **partially.** VAPIC/SMRAM → `qemu-device-surface`. KVM `paging64_invlpg()` → **applies, irreducible**, this is `kernel-cve`. The libslirp heap-spray that located the hijacked callback → absent. The CUPS pivot → `agent_vm` accepts only the sandbox ports, so host :631 was never reachable. |
 
-**What this changes in the model.** Not the shape — the emphasis. `kernel-cve`
-was always `accepted`; it is now the **load-bearing** acceptance, and everything
-else here is defence in depth around a hole we cannot close. That is why host
-compromise moved from *out of scope* to *assumed and bounded* (see the last
-section), and why any monitoring work starts at enforcement rather than at
-detection.
+**What it means for this model.** `kernel-cve` is the **load-bearing** acceptance, and everything else here is defence in depth around a hole we cannot close. That is why host compromise is *assumed and bounded* (the last section), not out of scope.
 
-**What it does not change:** his recommended fix is Firecracker, which has no PCI
+His recommended fix is Firecracker, which has no PCI
 bus and therefore no VFIO. A project built around a passed-through GPU cannot
 take that advice. The candidate that fits is Cloud Hypervisor — same minimal
 device model, but it supports VFIO and virtio-fs. Filed, not done.
@@ -70,9 +60,6 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
   *our* cloud-init, and the process runs as you rather than as uid 1001. But it
   *is* network-facing (apt, nodesource), so "libslirp is absent" is a claim about
   the session path only. Do not let it drift into a claim about the project.
-- This was not foresight about libslirp. The runtime that used userspace
-  networking (the rootless appliance) was deleted in 2026-08 for unrelated
-  reasons, as the weakest boundary on offer. It paid off anyway.
 - **`-netdev user` must never come back.** It is the single easiest fix for any
   networking problem — no bridge, no root, no `qemu-bridge-helper` — and taking it
   would hand back an entire published escape chain. If the bridge is broken, fix
@@ -80,7 +67,7 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 
 ## qemu-device-surface — every emulated device is reachable
 
-- **L/I/S**: med / critical / mitigated (2026-09-14)
+- **L/I/S**: med / critical / mitigated
 - Guest userspace talks to every device qemu instantiates, and qemu instantiates
   a great many by default. Measured with `info qtree`: **26 device types before,
   14 after**.
@@ -106,7 +93,7 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 
 ## Trust boundaries
 
-1. **The agent uid (1001).** Kernel DAC, the persistent `agent_isolate` skuid
+1. **The kata uid (1001).** Kernel DAC, the persistent `agent_isolate` skuid
    chain and the storage ownership split all hang on this uid. Anything crossing
    uid 1001 → another uid on the host (root included) breaches the sandbox.
 2. **The host bridge.** The guest lives behind KVM; the bridge is its only
@@ -121,15 +108,14 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 ## qemu-uid-drop — an escape lands soft
 
 - **L/I/S**: n/a / n/a / **do not remove**
-- `vm.sh` launches qemu with `-run-with user=agent`, so the vCPU thread — the
+- `vm.sh` launches qemu with `-run-with user=kata`, so the vCPU thread — the
   thing a hypervisor escape actually rides — is uid 1001 by the time the guest
   executes its first instruction. The escape therefore lands *inside*
   `agent-isolate`'s jurisdiction instead of as root.
 - This is why the whole model can hang off one uid. Everything below that says
   "an escaped qemu" is relying on it.
 - Checked by: `tests/MANUAL.md` (needs a running session).
-- **Verified on hardware 2026-10-23** from `/proc/<qemu pid>/status` of a live
-  session: uid `agent`, `CapEff: 0`, `NoNewPrivs: 1`, `Seccomp: 2`. qemu runs with
+- On a live session, `/proc/<qemu pid>/status` shows uid 1001, `CapEff: 0`, `NoNewPrivs: 1`, `Seccomp: 2`. qemu runs with
   `-sandbox on,obsolete=deny,spawn=deny,resourcecontrol=deny`. `elevateprivileges`
   is deliberately absent: `deny` blocks the set*uid that `-run-with` itself
   performs, and `children` cannot set `no_new_privs` on this qemu.
@@ -147,23 +133,21 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 - A dedicated unit rather than `nftables.service`, so it cannot collide with
   whatever else filters on the host: ufw/firewalld own the `ip`/`ip6` families,
   this is `inet` and every rule is skuid-qualified.
-- **Not a destination list.** Until 2026-11-08 it accepted `oifname "lo"`, then
-  dropped RFC1918 + CGNAT + link-local + multicast, under policy accept. Traffic
-  to any of the host's own addresses leaves via `lo`, so an escaped qemu could
-  reach 127.0.0.1 (CUPS), the proxy on 10.201.0.1 and the public internet
-  directly: measured, and missed because nothing probed from that uid. Checked
-  now by `tests/guards.sh` I1–I3. Do not reintroduce exceptions.
+- **Not a destination list, and no exceptions.** Traffic to any of the host's own
+  addresses leaves through `lo`, so accepting `oifname "lo"` would give an escaped
+  qemu 127.0.0.1, the proxy and, through it, the internet. Checked by
+  `tests/guards.sh` I1–I3.
 
 ## host-spoof — the gate must judge the destination
 
-- **L/I/S**: **was high** / critical / mitigated (2026-09-13)
-- The allowlist ran on mitmproxy's `request.pretty_host`, which prefers the
-  client's `Host:` header. So the gate audited a name the client chose while
-  forwarding to a destination it never looked at, and **one curl flag reached any
-  address on the machine** — host loopback, the LAN, the tailnet. `agent_isolate`
-  cannot help: that socket belongs to mitmproxy as uid 1000, not to the guest.
-- Worse than the hole: `podman logs` printed `ALLOW pypi.org GET /exfil-proof`
-  for traffic delivered to `127.0.0.1`. A monitor reading attacker-controlled
+- **L/I/S**: high / critical / mitigated
+- mitmproxy's `request.pretty_host` prefers the client's `Host:` header. A gate
+  that judges it audits a name the client chose and forwards to a destination it
+  never looked at: **one curl flag reaches any address on the machine**, host
+  loopback, the LAN and the tailnet included. `agent_isolate` cannot help: that
+  socket belongs to mitmproxy as uid 1000, not to the guest.
+- Worse than the hole: the log then says `ALLOW pypi.org` for traffic delivered
+  to `127.0.0.1`. A monitor reading attacker-controlled
   data reports the attacker's story, confidently.
 - **Mitigation**: `Egress._gate` judges `request.host` (the request line / the
   CONNECT authority) and additionally **refuses any mismatch** with the `Host:`
@@ -183,15 +167,13 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
   (`swe` / `research` / `local`), so a SWE session does not carry a model
   registry. `kata up --profile NAME`; an unknown name refuses to load rather than
   falling back to anything.
-- **Mitigation (matching)**: entries are **literal**, not regex. The old
-  hand-anchored patterns had two unescaped dots, and in a deny-by-default list an
-  unescaped dot *widens* the pattern. A leading dot means "this name and any
+- **Mitigation (matching)**: entries are **literal**, not regex: in a
+  deny-by-default list, one unescaped dot *widens* the pattern. A leading dot means "this name and any
   subdomain"; anything else is exact.
 - **Mitigation (method)**: `READ_ONLY` pins hosts that have no business receiving
   a body, with a per-host path escape hatch. The important one is
   `github.com: ("/git-upload-pack",)` — fetch is a POST to that path, push is a
-  POST to `/git-receive-pack`, so the gate now agrees with the project's own
-  claim that the agent pushes nowhere.
+  POST to `/git-receive-pack`. Where a VM can push to is in `code-out`.
 - **Be honest about what the pin buys**: it removes bulk upload, not the channel.
   A GET still carries data in a path or query string, just slowly and visibly.
 - Re-justify the list periodically; nothing else ever shrinks it.
@@ -200,7 +182,7 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 ## key-swap — spending a key the sandbox cannot read
 
 - **L/I/S**: low / high / mitigated
-- Real upstream keys live in `$UPSTREAM_KEYS_FILE` on the host (root-owned 0600;
+- Real upstream keys live in `$UPSTREAM_KEYS_FILE` on the host (yours, 0600;
   `net-up.sh` **refuses** anything looser, and *parses* the file rather than
   sourcing it — it is data, and `source` would run a fat-fingered edit as root).
   The guest sends the sentinel `sk-kata`; the addon substitutes the real key on
@@ -212,12 +194,34 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
   session onto metered billing **silently** — no error, nothing in the logs.
   Booting the VM cannot catch that, because the bad case looks like success.
 - The swap keys on the **gated destination**, never on the client's claim (see
-  `host-spoof`: the first version of the swap read the same spoofable field, so
-  `Host: api.anthropic.com` aimed anywhere installed the real key into that
-  request).
+  `host-spoof`: otherwise `Host: api.anthropic.com` aimed anywhere would install
+  the real key into that request).
 - The addon logs key *names*, never values — `podman logs` is wheel-readable.
 - Checked by: `test_addon.py` (both directions; the stub can hold a fake key,
   this host holds none).
+
+## code-out — where work leaves to, and an open channel both ways
+
+- **L/I/S**: high / med / accepted
+- `github.com` takes a push with your `GITHUB_TOKEN` only, and none without it.
+- What is there must be treated as readable by the agent and as **hostile input**:
+  every agent writes there, so one bad VM can reach the others
+  through text.
+- **The rule that keeps the VM meaningful**: nothing an agent can write there is
+  executed on your machine unread. A protected `main` is the server's side of it
+  and is **not checked here**.
+- The guest never sees the token, but all VMs share it, so the server cannot tell
+  them apart. Scope it to the repositories agents work on.
+- **Why a GitHub push needs the sentinel**: any other credential could belong to
+  the attacker, and a push to their repository looks like normal work.
+- Checked by: `test_addon.py` ("push").
+
+## vm-to-vm — one VM posing as, or attacking, another
+
+- **L/I/S**: low / med / mitigated
+- `agent_l2` (nft, bridge family) lets a tap send only with its own MAC and
+  address; `isolated` bridge ports exchange no frames. Both are host-side.
+- Checked by: `tests/l2.sh`, with controls that remove each mechanism.
 
 ## mitm-ca — the proxy is a CA the guest trusts
 
@@ -276,25 +280,12 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 
 - **L/I/S**: low / med / mitigated
 - Rootful podman, `--network=host` bound only to the RFC1918 bridge IP,
-  `--cap-drop=ALL`, `--security-opt=no-new-privileges`, known upstream images,
+  `--cap-drop=ALL`, `--security-opt=no-new-privileges`, a known upstream image,
   under the **default** podman AppArmor profile.
-- **Do not re-add `apparmor=unconfined`.** An earlier revision unconfined the
-  containers on a wrong diagnosis. The real startup failure was `--cap-drop=ALL`
-  colliding with the mitmproxy image's root entrypoint (a `stat` needing
+- **Do not add `apparmor=unconfined`.** If the container does not start, the
+  cause is `--cap-drop=ALL` colliding with the mitmproxy image's root entrypoint (a `stat` needing
   `CAP_DAC_READ_SEARCH`, then a su-exec needing `CAP_SETUID`/`CAP_SETGID`); the
   fix is `--user 1000:1000 --entrypoint mitmdump`, which skips the wrapper.
-
-## virtiofsd-root — retired 2026-11-02
-
-- virtiofsd ran **as root** and parsed guest input to serve the home and any
-  `--ro`/`--rw` share; unlike qemu it could not drop privilege, because it had
-  to traverse trees the agent uid cannot. Measured 2026-10-23: uid 0,
-  `CapEff 0x880000df` (incl. DAC_OVERRIDE), `NoNewPrivs: 1`, its own seccomp
-  filter, `--sandbox=chroot`: confined, not unprivileged.
-- **Removed rather than hardened** (vm-v2): the home is a block volume, files
-  move over scp/rsync, code over git. No host process parses a guest filesystem
-  protocol any more. `tests/MANUAL.md` checks `pgrep virtiofsd` is empty during
-  a session. Don't bring a share back without re-opening this.
 
 ## storage-persistence — the volume survives the session
 
@@ -308,14 +299,12 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
   and exactly why real API keys stay on the host (`key-swap`). A tampered model
   file loads in a later session: prefer safetensors, distrust
   `trust_remote_code`.
-- **Mitigation — the bounds**: nothing from a session reaches the image (no
-  `--to`; the image is built from `guest/` alone, `base-poisoning`); a volume is
+- **Mitigation — the bounds**: nothing from a session reaches the image (it is
+  built from `guest/` alone, `base-poisoning`); a volume is
   disposable (`kata vol rm`, a fresh one per line of work); the host never
   mounts one; files pulled out land in a fresh empty directory and are treated
-  as untrusted (scp CVE-2019-6111 class); code returns only through
-  `git-interchange`.
-- The 2026-08 btrfs snapshot/rollback scheme went with the USB key
-  (`utils/disk.sh`): a disposable volume replaces a rollback.
+  as untrusted (scp CVE-2019-6111 class); code comes back as
+  a branch to review (`one-way-trust`).
 
 ## base-poisoning — root parses what the agent may have written
 
@@ -333,32 +322,22 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 - Cited in code as `(threat: base-poisoning)`. Checked by: `tests/guards.sh` W4,
   `tests/unit.sh` V2, `tests/MANUAL.md` (the live write attempt).
 
-## git-interchange — one-way work return
+## one-way-trust — what comes back is read, not run
 
-- **L/I/S**: low / med / mitigated
-- **The governing rule: trust flows one way.** Code may flow you → sandbox
-  freely; the reverse is *inspect and read only*. A model pickle, a
-  `trust_remote_code=True` repo or a `pip install -e .` of an agent-authored tree
-  all run arbitrary code as whoever loads them. The single sanctioned return
-  channel is `git fetch` — git objects are data, not executables.
-- `kata git up` runs an **unauthenticated** `git daemon` on the bridge, as *you*.
-  Two exposures: the sandbox writing where it shouldn't, and git's own pack
-  parsing as your uid.
-- **Mitigation (writes)**: only `<name>-agent.git` sets `daemon.receivepack=true`,
-  so a push anywhere else is refused by git itself with `service not enabled`,
-  before any object is written. `--export-all` is never passed, so a repo without
-  `git-daemon-export-ok` is not served at all. `receive.maxInputSize` caps a push.
-- **Mitigation (reach)**: bound to the bridge address only, never `0.0.0.0`, and
-  reachable solely through the `$SANDBOX_HOST_PORTS` accepts. `kata down` closes
-  the port even if the daemon keeps running.
-- **The egress repo is append-only** (`receive.denyDeletes` +
-  `denyNonFastForwards`). This is not branch protection — your branches were never
-  reachable. It protects the **review trail**: otherwise the agent can rewrite
-  history you already fetched and read, and a second `kata project pull`
-  disagrees with the first for no visible reason.
-- **Accepted**: pack parsing runs as your uid for data the agent controls — the
-  same posture as `git fetch`-ing its tree by hand, which is what it replaces.
-- Checked by: `tests/MANUAL.md` G1–G6 (needs a running guest).
+- **L/I/S**: med / high / partial
+- Code may flow you → sandbox freely; the reverse is *inspect and read only*. A
+  model pickle, a `trust_remote_code=True` repo, a `Makefile` or a
+  `pip install -e .` of an agent-authored tree all run arbitrary code as whoever
+  loads them.
+- **Mitigation**: code comes back as a branch on a git server (`code-out`), and git
+  objects are data, so a fetch runs nothing. Files come over ssh into a fresh,
+  empty directory.
+- **Partial, because the last step is you**: nothing here can stop you from
+  building an unread branch. Look first at what runs by itself: CI configuration,
+  package scripts, `Makefile`s, editor tasks.
+- An agent on the host that reads what a VM wrote is in the same position, and
+  text is enough to steer it. Give it its own user, without your files, sudo or
+  the ssh key to the VMs.
 
 ## gpu-firmware-persistence — can the guest write to the card?
 
@@ -384,12 +363,10 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 - The guest reaches the host kernel through KVM, virtio and (under `--gpu`) VFIO.
   `vm.sh`, `net-up.sh` and `vol.sh` run under `sudo`. There is no defence here
   beyond a hardened kernel and prompt updates.
-- **VFIO made one of these strictly better.** The proprietary NVIDIA module used
-  to be reachable from the agent uid via a `/dev/nvidia*` ACL, so a driver bug
-  landed in host ring 0. Now the host unbinds the card and loads no NVIDIA module
-  at all while in sandbox mode; the driver facing the untrusted workload runs
+- **VFIO makes one of these strictly better.** The host unbinds the card and
+  loads no NVIDIA module at all while in sandbox mode; the driver facing the untrusted workload runs
   *inside* the guest. The residual is `vfio-pci` + the IOMMU — much smaller and
-  much better audited. Do not reintroduce agent ACLs on the device nodes.
+  much better audited. Never give the kata uid an ACL on the device nodes.
 - **Interrupt remapping is the security gate for passthrough**, and it is a hard
   requirement: without it VFIO needs `allow_unsafe_interrupts=1`, which lets the
   guest inject MSIs at the host and defeats the entire project. `kata doctor
@@ -401,9 +378,8 @@ device model, but it supports VFIO and virtio-fs. Filed, not done.
 
 ## The two tiers, and what "out of scope" means
 
-"Out of scope" was doing double duty here, and after the escape report the two
-meanings need separating. One of them means *someone else's problem*. The other
-means *we cannot prevent this, so we bound what it costs* — and that is not the
+"Out of scope" can mean two things. One of them is *someone else's problem*. The other
+is *we cannot prevent this, so we bound what it costs* — and that is not the
 same as not caring.
 
 > **Tier 1 — containment.** Keep the agent in. Everything above this line.
@@ -420,24 +396,11 @@ Real API keys are the deliberate exception — they are on the host in
 `$UPSTREAM_KEYS_FILE` precisely so the *guest* cannot read them, and they are
 revocable, which is what makes that trade acceptable.
 
-This tier's work is an **inventory**, and it is not finished: enumerate what host
-root actually buys on this laptop today, and re-check it when the migration off
-this machine is done. An inventory that lives in one person's head cannot tell
-you when you are finished.
-
-**Baseline, 2026-09-15 — 9 present, 13 already clear.** Gone from this laptop:
-`.aws`, `.kube`, `.gcloud`, `.pypirc`, `.docker`, `.netrc`, `.password-store`,
-the firefox profile, `.git-credentials`. Still here, and therefore still what an
-escape buys: `~/.ssh/id_ed25519` + `known_hosts` + `config`,
-`~/.config/gh/hosts.yml`, `~/.npmrc`, three chromium-family profiles, and a
-running `tailscaled` (which is a credential *and* a route to everything else on
-the tailnet — the single biggest item on the list).
-
-The checker that produced those numbers was written here and then moved out to
-`secproj/` on 2026-09-15: it audits the *machine*, not the boundary, and it wants
-to grow in a direction this repo should not (sudo, ripgrep over the disk for key
-material). The number stays here because it is the tier-2 baseline; the tool
-does not.
+This tier's work is an **inventory** of your own machine: `~/.ssh`, cloud and forge
+credentials (`~/.config/gh`, `~/.npmrc`, `~/.netrc`), browser profiles, and a
+running `tailscaled`, which is a credential *and* a route to everything else on
+the tailnet. Write it down and check it again now and then: one that lives in your
+head cannot tell you when you are finished.
 
 **Genuinely out of scope** — someone else's problem, or a different project:
 physical access, firmware attacks against the host, Spectre-class side channels,

@@ -33,7 +33,7 @@ prefer_fqdn_over_hostname: false
 
 users:
   - name: agent
-    uid: @@AGENT_UID@@
+    uid: @@GUEST_UID@@
     shell: /usr/bin/zsh
     groups: [sudo]
     lock_passwd: false
@@ -105,7 +105,9 @@ apt:
         -----END PGP PUBLIC KEY BLOCK-----
 
 package_update: true
-package_upgrade: false
+# The cloud image is only respun every few weeks: without this, a fresh build
+# still ships old packages. A new kernel is fine, dkms builds nvidia for it too.
+package_upgrade: true
 
 packages:
   - zsh
@@ -123,7 +125,6 @@ packages:
   - python3-venv
   - python3-pip
   - nodejs
-  - neovim
   - jq
   - fd-find
   - ripgrep
@@ -132,7 +133,7 @@ packages:
   - eza
   - bat
   # The CLI toolbox that the Ubuntu archive has. Everything else is a download,
-  # installed per volume from ~/.agents/TOOLS.md: downloads failed the build.
+  # installed by guest/image/provision.sh, which retries and reports.
   - tree
   - miller
   - sqlite3
@@ -146,16 +147,8 @@ packages:
 
 write_files:
   # --- proxy + shell env ----------------------------------------------------
-  # NO_PROXY covers the whole host IP, so the host-side services that live there
-  # — the git daemon — are reached DIRECTLY and
-  # clients skip mitmproxy for them on their own. Keep it: without it those go
-  # through the allowlist, which does not (and should not) list @@HOST_IP@@.
-  #
-  # OPENAI_BASE_URL used to point at litellm on :4000. That service is gone
-  # (2026-09-11); API-key providers are now reached at their REAL urls through
-  # the proxy, which swaps @@KEY_SENTINEL@@ for the real key on the host side.
-  # Good riddance to the trap where a global OPENAI_BASE_URL misrouted Codex's
-  # OAuth into litellm and had to be unset by hand for a Codex session.
+  # NO_PROXY covers the host IP: a service there ($SANDBOX_HOST_PORTS) is
+  # reached directly, not through an allowlist that does not list it.
   - path: /etc/environment
     content: |
       HTTP_PROXY=http://@@HOST_IP@@:@@PROXY_PORT@@
@@ -170,6 +163,8 @@ write_files:
       # onto metered billing. Export it per-command instead.
       OPENROUTER_API_KEY=@@KEY_SENTINEL@@
       IN_AGENT_VM=1
+      # The image is the version: rebuild to update.
+      DISABLE_AUTOUPDATER=1
       COLORTERM=truecolor
       EDITOR=nvim
       VISUAL=nvim
@@ -183,9 +178,8 @@ write_files:
 
   # --- static address on the host bridge ------------------------------------
   # net-up.sh creates the bridge at @@HOST_IP@@/24 and runs NO DHCP server, so
-  # the guest must be static. Match by name glob, not a fixed `enp0s3`: the
-  # virtio-net name shifts with PCI slot, and adding a VFIO GPU changes the
-  # topology — pinning it stalled boot when it became enp1s0.
+  # the guest must be static: one address per MAC the host can hand out. Never
+  # match a name (`enp0s3`): it shifts with the PCI slot, so with a VFIO GPU.
   #
   # No default route and no nameservers, deliberately. Everything off-subnet is
   # dropped by the agent_vm forward chain anyway, and the proxy does all name
@@ -201,12 +195,7 @@ write_files:
       network:
         version: 2
         ethernets:
-          agent0:
-            match:
-              name: "en*"
-            dhcp4: false
-            dhcp6: false
-            addresses: [@@VM_IP@@/@@PREFIX@@]
+@@VM_NETS@@
 
   # --- system zshrc ---------------------------------------------------------
   # Mirrors the old programs.zsh.interactiveShellInit. The order is
@@ -269,13 +258,32 @@ write_files:
       Environment=TERM=xterm-256color
       Environment=COLORTERM=truecolor
       ExecStart=
-      ExecStart=-/sbin/agetty -o '-p -- agent' --noclear --autologin agent --keep-baud 115200,57600,38400,9600 %I $TERM
+      ExecStart=-/sbin/agetty -o '-p -f -- agent' --noclear --autologin agent --keep-baud 115200,57600,38400,9600 %I $TERM
 
   # Run by build-base.sh on every build (CUDA_CMD below).
   - path: /usr/local/sbin/kata-install-cuda
     permissions: "0755"
     encoding: b64
     content: @@B64_CUDA@@
+
+  - path: /etc/systemd/system/kata-home.service
+    content: |
+      [Unit]
+      Description=link the home volume to the image's CLAUDE.md
+      RequiresMountsFor=/home/agent
+      Before=ssh.service serial-getty@ttyS0.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      User=agent
+      EnvironmentFile=/etc/environment
+      # `+`: as root, only to set the hostname.
+      ExecStartPre=+/opt/kata/kata-home.sh name
+      ExecStart=/opt/kata/kata-home.sh
+
+      [Install]
+      WantedBy=multi-user.target
 
 runcmd:
   # --- binary name shims ----------------------------------------------------
@@ -296,6 +304,13 @@ runcmd:
   - curl -fsSL -o /tmp/fastfetch.deb "https://github.com/fastfetch-cli/fastfetch/releases/download/@@FASTFETCH_VER@@/fastfetch-linux-amd64.deb"
   - [apt-get, install, -y, /tmp/fastfetch.deb]
   - [rm, -f, /tmp/fastfetch.deb]
+
+  # --- agents and tools -------------------------------------------------------
+  # payload.tar sits beside user-data on the seed disk (build-base.sh).
+  - [sh, -c, "mkdir -p /opt/kata /run/seed && mount -o ro LABEL=CIDATA /run/seed && tar -xf /run/seed/payload.tar -C /opt/kata; umount /run/seed"]
+  - [bash, /opt/kata/provision.sh]
+  - [systemctl, enable, kata-home.service]
+  - [git, config, --system, "credential.https://github.com.helper", "!f() { echo username=kata; echo password=@@KEY_SENTINEL@@; }; f"]
 
   # The agent uid owns everything it touches in here and there is no multi-user
   # threat model inside the guest, so git's ownership check is pure noise — it
@@ -336,6 +351,9 @@ runcmd:
   # egress the allowlist would otherwise have to permit.
   - [systemctl, disable, --now, unattended-upgrades.service]
   - [apt-get, purge, -y, snapd, unattended-upgrades]
+  - [systemctl, mask, apt-daily.timer, apt-daily-upgrade.timer]
+  # The ssh login banner: ads, and a count of updates frozen at build time.
+  - [sh, -c, "chmod -x /etc/update-motd.d/*"]
   - [apt-get, autoremove, -y]
   - [apt-get, clean]
   - [systemctl, enable, ssh]

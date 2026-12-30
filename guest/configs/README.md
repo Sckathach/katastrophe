@@ -15,11 +15,9 @@ configs/
 ├── fastfetch/config.jsonc     → ~/.config/fastfetch/     (seeded)
 ├── fastfetch/logo.ans         → ditto (raw ANSI — hence base64 when embedded)
 ├── fastfetch/word.txt         → ditto (cat'd by zshrc above fastfetch)
-├── agents/AGENTS.md           → ~/.agents/AGENTS.md      (seeded; CLAUDE.md, codex link to it)
-├── agents/TOOLS.md            → ~/.agents/TOOLS.md       (seeded; the per-volume tool checklist)
-└── mitm-ca.pem                (gitignored; per-deployment proxy CA)
+└── agents/CLAUDE.md           → /opt/kata/CLAUDE.md      (image; linked from ~/.claude)
 ```
 
 Seeding happens once. To update a file in an existing volume, copy it over:
-`scp guest/configs/agents/AGENTS.md kata:.agents/` (the `Host kata` entry is in
+`scp guest/configs/zsh/zshrc kata:.zshrc` (the `Host kata` entry is in
 README.md).

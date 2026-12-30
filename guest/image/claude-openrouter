@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# GUEST. Claude Code on OpenRouter, billed to its key instead of your subscription.
+#   claude-openrouter [-m MODEL] [any claude option]
+# MODEL: sonnet (default), opus, haiku, fable, or an OpenRouter id like z-ai/glm-5.
+set -euo pipefail
+model=sonnet
+if [[ "${1:-}" == -m || "${1:-}" == --model ]]; then
+  model="${2:?-m needs a model}"
+  shift 2
+fi
+latest() { echo "~anthropic/claude-$1-latest"; }
+case "$model" in sonnet | opus | haiku | fable) model="$(latest "$model")" ;; esac
+
+# Claude Code picks other models for subagents and small jobs. With another
+# vendor's model, those must follow it, or they are billed as Claude.
+opus="$model" sonnet="$model" haiku="$model"
+if [[ "$model" == *anthropic/* ]]; then
+  opus="$(latest opus)" sonnet="$(latest sonnet)" haiku="$(latest haiku)"
+fi
+
+# API_KEY must be empty, not unset, or Claude Code may talk to Anthropic itself.
+export ANTHROPIC_BASE_URL="${OPENROUTER_BASE_URL:-https://openrouter.ai/api}" \
+  ANTHROPIC_AUTH_TOKEN="${OPENROUTER_API_KEY:?not set, are you in a kata VM?}" \
+  ANTHROPIC_API_KEY="" \
+  ANTHROPIC_DEFAULT_OPUS_MODEL="$opus" ANTHROPIC_DEFAULT_SONNET_MODEL="$sonnet" \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL="$haiku"
+exec claude --model "$model" "$@"

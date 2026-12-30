@@ -1,14 +1,6 @@
 # GPU via VFIO
 
-Measured on this laptop, not assumed. The verification steps are the GPU rows in
-`tests/MANUAL.md`; this is the reasoning plus the traps.
-
-Validated end to end (2026-08-02):
-`--gpu` boots, the card and its audio function appear in the guest,
-`nvidia-smi` sees the 4090 and torch runs on it inside the guest. Since
-2026-10-29 the driver is in the one image (`kata build-base`); re-verified
-2026-10-29 (torch 2.15+cu132, matmul, `torch.compile`) and again after the
-driver-only image. Handing the card back also exercises the guard that refuses `--gpu` while the host still owns the card.
+Measured on one laptop (ASUS Zephyrus M16, RTX 4090 Laptop, Intel iGPU), not assumed. PCI addresses, connector names and group numbers below are that machine's; the reasoning is not. The checks are the GPU rows in `tests/MANUAL.md`, and `utils/gpu-torch-check.sh` proves torch and `torch.compile` on the card from inside a VM.
 
 - **Why it needs a reboot to switch sides.** `lsof /dev/dri/card1` shows
   `systemd` (pid 1), `systemd-logind`, `Hyprland`, `Xwayland`, and SDDM's
@@ -33,8 +25,7 @@ driver-only image. Handing the card back also exercises the guard that refuses `
   `allow_unsafe_interrupts=1`, which lets the guest inject MSIs at the host —
   that would defeat the whole project. `kata doctor --gpu` treats it as a hard
   failure; **never add the unsafe flag to make things work.**
-- **Switching modes RENAMES your display connector.** Hit on the first real
-  switch (2026-08-02). With the dGPU present there are two DRM cards, each with
+- **Switching modes RENAMES your display connector.** With the dGPU present there are two DRM cards, each with
   its own `eDP-1` connector, so aquamarine/Hyprland disambiguates and the Intel
   panel comes out as **`eDP-2`**. Blacklist `nvidia_drm` for VFIO and only one
   card remains — the panel is now **`eDP-1`**. Every config keyed to the old
@@ -58,14 +49,11 @@ driver-only image. Handing the card back also exercises the guard that refuses `
   `GPU_ROMFILE` if the guest driver ever refuses to init the device. Many
   Optimus laptops can't do this; we can.
 - **Guest driver version is unconstrained by the host's.** With VFIO the host
-  has no NVIDIA driver in the path at all. This is the opposite of the old
-  CDI/container arrangement, where the container had to match the host exactly
-  because it borrowed the host's libs. The image's `cuda-drivers` is the repo's
+  has no NVIDIA driver in the path at all. The image's `cuda-drivers` is the repo's
   latest driver; torch's own CUDA runtime must not be newer than what
   `nvidia-smi` reports.
 - **`--gpu` needs `RLIMIT_MEMLOCK` raised, and `prealloc=on` does NOT substitute
-  for it** (the comment here used to claim it did; wrong, and `--gpu` could
-  never have booted). Symptom: `vfio_container_dma_map(…, 0xc0000, 0x18000) =
+  for it.** Symptom without it: `vfio_container_dma_map(…, 0xc0000, 0x18000) =
   -12` → `qemu: hardware error: vfio: DMA mapping failed`, with the CPU dump
   showing `EIP=ffff2618` — SeaBIOS. VFIO pins guest RAM and charges the pages to
   `mm->locked_vm`. The initial map runs as root, where `CAP_IPC_LOCK` skips the
@@ -79,26 +67,18 @@ driver-only image. Handing the card back also exercises the guard that refuses `
   escaped qemu shouldn't be able to pin arbitrary host memory); the limit is
   inherited across the uid drop. `prealloc=on` stays, but only to pay the
   fault-in cost at boot rather than as stalls mid-run.
-- **"Image builds need the egress gate DOWN" is retired.** That was a
-  GPU-container rule (`pacman`/`npm` as uid 1001 vs the proxy-only gate).
-  `build-base.sh` boots the cloud image on plain SLIRP as *you*, and the gate
-  only scopes uid 1001, so it is simply irrelevant now.
 
-## `-vga none` made the GPU the primary display, and SeaBIOS wedged on its ROM
+## `-vga none` makes the GPU the primary display, and SeaBIOS hangs on its ROM
 
-Found 2026-09-15, the first `--gpu` boot after `qemu-device-surface` landed.
-
-**Symptom:** `kata vm --gpu` hangs at "waiting for ssh" forever. qemu is alive,
+Why the vfio-pci devices carry an empty `romfile=`. **Symptom without it:** `kata vm --gpu` hangs at "waiting for ssh" forever. qemu is alive,
 one vCPU pegged at ~100%, RSS shows prealloc finished — and **`serial.log` is
 zero bytes**.
 
-**Cause:** removing the emulated stdvga left the passed-through 4090 as the only
-VGA-class device on the bus. SeaBIOS therefore promoted it to primary display and
-tried to *execute* its option ROM to bring up a console. On a laptop dGPU that
+**Cause:** removing the emulated stdvga leaves the passed-through 4090 as the only
+VGA-class device on the bus. SeaBIOS therefore promotes it to primary display and
+tries to *execute* its option ROM to bring up a console. On a laptop dGPU that
 ROM is routinely incomplete — the real VBIOS lives in the system firmware, which
-POSTed the card long before qemu saw it — so SeaBIOS never returned. Before
-`-vga none` this could not happen: stdvga was primary, and the card's ROM was
-exposed but never run.
+POSTed the card long before qemu saw it — so SeaBIOS never returns.
 
 **Fix:** `romfile=` (empty) on the vfio-pci devices, which is the same trick
 `virtio-net-pci` has always used. The guest's nvidia driver reads the VBIOS off
@@ -111,11 +91,8 @@ serial log until the Linux kernel starts with `console=ttyS0`. So "no output at
 all" and "output that stops partway" are completely different failures, and only
 the second one is about the guest OS.
 
-**Latent bug found in passing:** `GPU_ROMFILE` was appended to `VFIO_ARGS[-1]`,
-i.e. the last device in the IOMMU group — the **HDMI audio function**, not the
-GPU. It had never been caught because the variable has never been set; it would
-have presented as "I dumped the vBIOS and passing it changed nothing". Now
-matched against `$GPU_ADDR` inside the loop.
+`GPU_ROMFILE` goes to the GPU only, matched on `$GPU_ADDR`, never to its HDMI audio
+function, which is in the same group.
 
 ## Benign qemu warning with `--gpu` — don't re-debug it
 
@@ -128,7 +105,7 @@ without p2pdma, so it declines. Nothing in a single-GPU setup uses that mapping
 `warning:`, not `hardware error:`, and the guest boots. It would only matter
 with two GPUs doing direct peer-to-peer (NCCL P2P).
 
-## A CUDA image keeps its compiler (2026-10-29)
+## The image keeps its compiler
 
 `nvidia-open` ships the kernel module as source and `nvidia-dkms-open` builds it
 against the image's kernel. `dkms` depends on `gcc | c-compiler` and `make |

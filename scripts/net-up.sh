@@ -44,7 +44,7 @@ fi
 # (nft/agent_isolate.nft explains why not nftables.service).
 if ! nft list table inet agent_isolate &>/dev/null; then
   refuse "nft table 'agent_isolate' is not loaded" <<EOF
-it is the persistent drop of everything uid ${AGENT_UID} sends, and it is the
+it is the persistent drop of everything uid ${KATA_UID} sends, and it is the
 one rule that outlives this script. Review ${REPO_ROOT}/nft/agent_isolate.nft first.
 If the unit is already installed then it FAILED: systemctl status agent-isolate
 fix: sudo cp ${REPO_ROOT}/nft/agent_isolate.nft /etc/nftables.d/ && sudo cp ${REPO_ROOT}/nft/agent-isolate.service /etc/systemd/system/ && sudo systemctl enable --now agent-isolate.service
@@ -56,9 +56,9 @@ if ! ip link show "$BRIDGE" &>/dev/null; then
   ip link add "$BRIDGE" type bridge
   ip addr add "${HOST_IP}/${PREFIX}" dev "$BRIDGE"
   ip link set "$BRIDGE" up
-  echo "[+] bridge $BRIDGE up (${HOST_IP}/${PREFIX})"
+  say "[+] bridge $BRIDGE up (${HOST_IP}/${PREFIX})"
 else
-  echo "[=] bridge $BRIDGE already present"
+  say "[=] bridge $BRIDGE already present"
 fi
 
 # vm.sh creates the tap itself. An `allow` line here would let any local user
@@ -73,7 +73,13 @@ fi
 # touched here.
 nft delete table inet agent_vm 2>/dev/null || true
 nft -f "${REPO_ROOT}/nft/agent_sandbox.nft"
-echo "[+] nft table agent_vm loaded"
+say "[+] nft table agent_vm loaded"
+# Reloading empties the set, and a VM missing from it is cut off.
+nft -f "${REPO_ROOT}/nft/agent_l2.nft"
+for name in $(vm_names); do
+  l2_allow "$(use_vm "$name" && state_field slot)"
+done
+say "[+] nft table agent_l2 loaded (one address per VM)"
 
 # --- Per-port accepts ($SANDBOX_HOST_PORTS) --------------------------------
 # Drop is terminal across chains at one hook, so each port needs a hole in BOTH
@@ -81,7 +87,7 @@ echo "[+] nft table agent_vm loaded"
 # persistent one is comment-tagged so re-runs and net-down.sh remove exactly it.
 #
 # Nothing goes into agent_isolate: guest traffic arrives over the bridge with no
-# skuid, and the only host process at the agent uid is qemu, which needs no TCP —
+# skuid, and the only host process at the kata uid is qemu, which needs no TCP —
 # so an escaped qemu cannot reach any host service.
 purge_tagged() { # $1=table $2=chain $3=tag
   local h
@@ -107,20 +113,20 @@ for port in $SANDBOX_HOST_PORTS; do
   nft insert rule inet agent_vm input \
     iifname "$BRIDGE" ip daddr "$HOST_IP" tcp dport "$port" accept
 done
-echo "[+] sandbox→host ports opened on ${HOST_IP}: ${SANDBOX_HOST_PORTS// /, }"
+say "[+] sandbox→host ports opened on ${HOST_IP}: ${SANDBOX_HOST_PORTS// /, }"
 
 if [[ "$HAVE_INET_FILTER" == true ]]; then
-  echo "[+] ingress punched through 'inet filter input'"
+  say "[+] ingress punched through 'inet filter input'"
 elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
   # ufw prints an interface rule's action as a bare ALLOW, not "ALLOW IN".
   if ufw status 2>/dev/null | grep -qE "on ${BRIDGE}[[:space:]].*ALLOW"; then
-    echo "[=] ufw: ALLOW on ${BRIDGE} — ok (agent_vm does the real filtering)"
+    say "[=] ufw: ALLOW on ${BRIDGE} — ok (agent_vm does the real filtering)"
   else
     # Safe: agent_vm input still drops everything else off the bridge.
-    echo "[!] ufw has no ingress ALLOW for ${BRIDGE}, the sandbox cannot reach the proxy — fix: sudo ufw allow in on ${BRIDGE}"
+    say "[!] ufw has no ingress ALLOW for ${BRIDGE}, the sandbox cannot reach the proxy — fix: sudo ufw allow in on ${BRIDGE}"
   fi
 else
-  echo "[=] no 'inet filter' table — make sure your firewall accepts input on ${BRIDGE} for: ${SANDBOX_HOST_PORTS// /, }"
+  say "[=] no 'inet filter' table — make sure your firewall accepts input on ${BRIDGE} for: ${SANDBOX_HOST_PORTS// /, }"
 fi
 
 # --- mitmproxy CA ---------------------------------------------------------
@@ -128,7 +134,7 @@ fi
 # build-base.sh bakes the public cert into the guest.
 install -d -m 0755 "$PROXY_CA_DIR"
 if [[ ! -s "$PROXY_CA_PEM" ]]; then
-  echo "[+] generating per-deployment mitmproxy CA at $PROXY_CA_DIR"
+  say "[+] generating per-deployment mitmproxy CA at $PROXY_CA_DIR"
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
   openssl req -x509 -newkey rsa:4096 -nodes \
@@ -143,9 +149,9 @@ if [[ ! -s "$PROXY_CA_PEM" ]]; then
   install -m 0644 "$TMP/cert.pem" "$PROXY_CA_CERT"
   rm -rf "$TMP"
   trap - EXIT
-  echo "[!] new CA — run 'kata build-base' to refresh the VM trust store"
+  say "[!] new CA — run 'kata build-base' to refresh the VM trust store"
 else
-  echo "[=] mitmproxy CA already present at $PROXY_CA_PEM"
+  say "[=] mitmproxy CA already present at $PROXY_CA_PEM"
 fi
 install -d -m 0755 "$PROXY_ETC_DIR"
 install -m 0644 "${REPO_ROOT}/proxy/mitmproxy/addon.py" "${PROXY_ETC_DIR}/addon.py"
@@ -163,15 +169,15 @@ chmod 0600 "$PROXY_CA_PEM"
 chmod 0644 "$PROXY_CA_CERT"
 
 # --- Upstream API keys ----------------------------------------------------
-# From $UPSTREAM_KEYS_FILE (root, 0600), with the environment as a fallback for
+# From $UPSTREAM_KEYS_FILE (yours, 0600), with the environment as a fallback for
 # direct runs. Parsed, never sourced: it is data, and `source` would execute a
 # fat-fingered edit as root. They reach only the container, never the guest.
 declare -A _kata_keyvals=()
 if [[ -f "$UPSTREAM_KEYS_FILE" ]]; then
   _envmode="$(stat -c '%a' "$UPSTREAM_KEYS_FILE")"
   _envowner="$(stat -c '%U' "$UPSTREAM_KEYS_FILE")"
-  if [[ "$_envowner" != root || "$_envmode" != 600 ]]; then
-    echo "[!] ${UPSTREAM_KEYS_FILE}: want root-owned mode 600, got ${_envowner} ${_envmode} — fix: sudo chown root:root ${UPSTREAM_KEYS_FILE} && sudo chmod 600 ${UPSTREAM_KEYS_FILE}" >&2
+  if [[ ("$_envowner" != "$HOST_USER" && "$_envowner" != root) || "$_envmode" != 600 ]]; then
+    say "[!] ${UPSTREAM_KEYS_FILE}: want mode 600 and owner ${HOST_USER}, got ${_envowner} ${_envmode} — fix: sudo chown ${HOST_USER} ${UPSTREAM_KEYS_FILE} && sudo chmod 600 ${UPSTREAM_KEYS_FILE}" >&2
     exit 1
   fi
   while IFS= read -r _line || [[ -n "$_line" ]]; do
@@ -188,6 +194,7 @@ fi
 PROXY_KEY_ARGS=(
   -e "KATA_KEY_SENTINEL=${KEY_SENTINEL}"
   -e "KATA_ALLOWLIST_PROFILE=${ALLOWLIST_PROFILE}"
+  -e "KATA_HOST_IP=${HOST_IP}"
 )
 _kata_keys_found=()
 for k in $UPSTREAM_API_KEYS; do
@@ -200,9 +207,9 @@ done
 unset v
 # Names only, never values.
 if ((${#_kata_keys_found[@]})); then
-  echo "[*] upstream keys: ${_kata_keys_found[*]}"
+  say "[*] upstream keys: ${_kata_keys_found[*]}"
 else
-  echo "[*] upstream keys: none, API-key providers will 502 — fix: KEY=value lines in ${UPSTREAM_KEYS_FILE} (root:root, 0600)"
+  say "[*] upstream keys: none, API-key providers will 502 — fix: KEY=value lines in ${UPSTREAM_KEYS_FILE} (0600)"
 fi
 
 # --- mitmproxy (rootful podman, --network=host) ---------------------------
@@ -248,5 +255,5 @@ ss -lnt "sport = :${PROXY_PORT}" | grep -q "${HOST_IP}:${PROXY_PORT}" ||
     exit 1
   }
 
-echo "[ok] net up — bridge=${BRIDGE} proxy=${HOST_IP}:${PROXY_PORT} (mitmproxy)"
-echo "     allowlist profile: ${ALLOWLIST_PROFILE}  (kata up --profile NAME to change)"
+say "[ok] net up — bridge=${BRIDGE} proxy=${HOST_IP}:${PROXY_PORT} (mitmproxy)"
+say "     allowlist profile: ${ALLOWLIST_PROFILE}  (kata up --profile NAME to change)"

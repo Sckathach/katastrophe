@@ -4,17 +4,25 @@ Everyday use, after [install.md](install.md).
 
 ## The home volume
 
-The agent's home is a **volume**: a raw ext4 disk image the guest mounts as `/home/agent`. `~/.claude`, venvs, `~/.cache/huggingface`, `~/.npm-global` and every checkout persist across sessions with no configuration, while `/` stays a throwaway overlay that is deleted at poweroff. That is also the security shape: the agent writes to exactly one thing, its own disk; the host never mounts it, and work comes back over git — never by running what it produced.
+The agent's home is a **volume**: a raw ext4 disk image the guest mounts as `/home/agent`. `~/.claude`, venvs, `~/.cache/huggingface`, `~/.npm-global` and every checkout persist across sessions with no configuration, while `/` stays a throwaway overlay that is deleted at poweroff. That is also the security shape: the agent writes to exactly one thing, its own disk; the host never mounts it, and work comes back as a branch to review, never by running what it produced.
 
 ```bash
 kata vol new main            # create + format + seed (VM_VOLUME_SIZE, 400G sparse)
 kata vol ls                  # size, used, which one is attached
 kata vol grow main 600G      # detached only; the guest grows its fs at next boot
-kata vm --ssh --vol other    # attach another one (default: VM_VOLUME=main)
+kata vm --ssh other          # a VM on another one, beside the first (default: main)
 kata vol rm other            # gone for good
+kata vm --tmp                # a throwaway VM (tmp1, tmp2, … or a NAME): its volume
+                             # is deleted at poweroff, so push your work first
 ```
 
-A volume is `$VM_VOLUMES_DIR/NAME.raw` (root, 0600): a sparse file that costs only what is written, attached to the guest as a second disk and mounted there by its label. It is formatted and seeded on the host **without being mounted** (`mkfs.ext4 -d`), and the host never mounts it afterwards: everything in it is guest-written. Logins (Claude, HF) happen once per volume; deleting a volume does not revoke them server-side, so revoke old sessions in the account settings now and then.
+A volume is `$VM_VOLUMES_DIR/NAME.raw` (root, 0600): a sparse file that costs
+only what is written, attached to the guest as a second disk and mounted there by
+its label. It is formatted and seeded on the host **without being mounted**
+(`mkfs.ext4 -d`), and the host never mounts it afterwards: everything in it is
+guest-written. Logins (Claude, HF) happen once per volume; deleting a volume does
+not revoke them server-side, so revoke old sessions in the account settings now
+and then.
 
 ## Files in and out
 
@@ -86,20 +94,21 @@ anywhere through it. Cookies are not scoped by port, so the page can read any
 non-`HttpOnly` cookie another `localhost` server set; a separate browser profile
 for forwarded ports avoids that.
 
-## Projects
+## Code: a branch to review
 
-Move a project in and out **only over git** (objects are data, never executed):
+Agents clone and push over HTTPS; git in the VM is already set up for GitHub. The token stays on the host:
 
 ```bash
-kata git up                          # git daemon on the bridge (runs as you)
-kata project add  ~/code/myproj      # ingress (fetch-only) + egress (push) bare repos
-kata project push myproj             # (in your checkout) update the sandbox's copy
-kata project pull myproj             # fetch the sandbox's work into refs/agent/* — review, never run
+# host: a fine-grained token, limited to the repositories agents work on, with
+# "Contents: read and write" and nothing else
+echo 'GITHUB_TOKEN=github_pat_…' >> ~/.config/kata/env && chmod 600 ~/.config/kata/env
+kata down && kata up
 ```
 
-Inside the sandbox that is plain `git clone git://10.201.0.1:9418/myproj.git`,
-then `git pull` / `git push` — the daemon serves the ingress repo fetch-only and
-only the `-agent` repo accepts pushes.
+The VM never sees it, and the gate refuses a push to github.com with any other
+one. Protect `main` on the server: the gate cannot tell branches apart.
 
-**Local search** (a searxng instance on the host, reached the same way as the
-git daemon) is not implemented in this public version.
+`git fetch` runs nothing; building or running the branch does, so read it first.
+Details: [interchange.md](interchange.md).
+
+Inside the VM, `claude` is Claude Code (log in once per volume) and `claude-openrouter [-m MODEL]` is the same billed to your OpenRouter key.

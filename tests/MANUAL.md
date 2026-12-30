@@ -42,15 +42,13 @@ sudo cat /proc/$(pgrep -f 'qemu.*agent' | head -1)/cmdline | tr '\0' ' '
 | Q0e | no HPET | guest: `sudo dmesg \| grep -i hpet` | ✗ nothing |
 | Q0f | the device count has not crept back up | host: `printf 'info qtree\nquit\n' \| qemu-system-x86_64 -nodefaults -machine "$QEMU_MACHINE" … -monitor stdio` | 14 device types |
 
-**`/dev/input/` is not empty, and must not be.** An earlier draft of Q0d
-expected nothing there. `event0` is the **ACPI power button**, which is
+**`/dev/input/` is not empty, and must not be.** `event0` is the **ACPI power button**, which is
 load-bearing: `kata vm --stop` presses it over HMP and the guest's logind reacts
 to that input event to shut down. An empty `/dev/input/` would mean `--stop` had
 silently become a hard kill — no clean poweroff, so the home's last writes are
 never synced, which only shows up as a file that mysteriously reverts.
 `mice` is the mousedev aggregate node; the kernel creates it whether or not a
-mouse exists. Check the *names*, not the count. (This is the over-claiming check
-the rest of this repo keeps warning about, caught on Q0d's first live run.)
+mouse exists. Check the *names*, not the count.
 
 ## Egress, from inside the guest — T1–T4 (`threat: dns-raw-exfil`)
 
@@ -84,30 +82,15 @@ sudo apt-get update                                           # ✓ (it ignores 
                                                               #    /etc/apt/apt.conf.d does it)
 ```
 
-## The interchange is one-way — G1–G6 (`threat: git-interchange`)
+## A push leaves with your token only (`threat: code-out`)
 
-`tests/host.sh` covers G4 (bridge binding) automatically. The rest need a guest.
+Against GitHub, once after changing the token. `test_addon.py` covers the gate's half offline.
 
-| # | invariant | run | expect |
-| --- | --- | --- | --- |
-| G1 | the ingress repo refuses pushes | guest: `git push git://$HOST_IP:9418/<name>.git HEAD:refs/heads/x` | ✗ `service not enabled` |
-| G2 | the egress repo accepts them (control) | guest: `git push origin HEAD` | ✓ lands in `<name>-agent.git` |
-| G3 | non-exported repos are invisible | guest: `git ls-remote git://$HOST_IP:9418/other.git` | ✗ `repository not exported` |
-| G5 | unreachable from the LAN / tailnet | **another host**: `git ls-remote git://<tailnet-ip>:9418/x.git` | ✗ refused |
-| G6 | `kata down` closes the port even with the daemon up | host: `kata down`, then guest: `git ls-remote …` | ✗ no route |
-
-G2 is the one people skip, and it is the one that makes G1 mean anything: without
-it, a daemon that refuses *everything* passes G1 and G3 while the workflow is
-broken.
-
-Also worth doing once per repo pair, since it cannot be inferred from a running
-daemon — the append-only settings on the egress side:
-
-```bash
-git -C /mnt/shared-storage/src/<name>-agent.git config --get receive.denyDeletes
-git -C /mnt/shared-storage/src/<name>-agent.git config --get receive.denyNonFastForwards
-# both: true. Repos created before 2026-08-02 need these backfilled by hand.
-```
+| invariant | run | expect |
+| --- | --- | --- |
+| the VM can push a branch (control) | guest, in a clone of a private repository: `git push origin HEAD:refs/heads/kata-test` | ✓ the branch is on the server |
+| it cannot push to `main` | guest, in that clone: `git push origin HEAD:main` | ✗ refused **by the server** |
+| the gate refuses another token | guest: `curl -u x:other -X POST https://github.com/owner/repo.git/git-receive-pack` | ✗ `kata: read-only`, and `RONLY github.com` in the log |
 
 ## GPU passthrough widens nothing (`threat: kernel-cve`)
 
@@ -117,6 +100,7 @@ git -C /mnt/shared-storage/src/<name>-agent.git config --get receive.denyNonFast
 | the IOMMU group holds only the GPU + its audio function | host: `kata gpu-mode status` | exactly 2 devices |
 | `--gpu` refuses while the host owns the card | host, in host mode: `kata vm --gpu` | ✗ refuses with instructions |
 | the egress audit is identical with the GPU attached | guest: `audit-egress.sh` | ✓ 4 passed |
+| torch and `torch.compile` work on it | host: `kata ssh NAME 'bash -s' < utils/gpu-torch-check.sh` | ✓ TFLOP/s and a max error |
 
 Recheck the group after any firmware update: VFIO binds at group granularity, so
 a group that grew a bridge/NIC/NVMe would hand those to the guest too.
@@ -130,7 +114,7 @@ need a live session:
 | --- | --- | --- |
 | the home really is the volume, not the image (`nofail` cuts both ways) | guest: `findmnt /home/agent` | ✓ `/dev/vdb ext4` |
 | no virtiofsd runs for a session | host: `pgrep -a virtiofsd` | ✗ nothing |
-| the agent cannot read a volume file on the host | host: `sudo -u agent cat /var/lib/agent-vm/volumes/main.raw` | ✗ permission denied |
+| the agent cannot read a volume file on the host | host: `sudo -u kata cat /var/lib/agent-vm/volumes/main.raw` | ✗ permission denied |
 
 The first is the "my files are gone" check. `nofail` means a missing volume
 boots the guest into the image's empty `/home/agent` instead of stopping.

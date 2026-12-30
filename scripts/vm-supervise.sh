@@ -34,6 +34,7 @@ finish() {
   rm -f "$VM_STATE_FILE"
   rm -f "$OVERLAY"
   ip link del "$VM_TAP" 2>/dev/null
+  l2_forget "$VM_SLOT"
   rm -rf "$RUN_DIR"
   log "session ${SESSION} cleaned up"
 }
@@ -67,6 +68,11 @@ QEMU_PID="" # reaped — don't let finish() signal a stale pid
 
 if [[ $QEMU_RC -eq 0 ]]; then
   log "qemu exited (guest poweroff, or SIGTERM from --stop --force)"
+  # Only here: after a crash or a host shutdown the work may still be needed.
+  if [[ -n "$TMP_VOL" ]]; then
+    rm -f "$TMP_VOL"
+    log "deleted the throwaway volume ${TMP_VOL}"
+  fi
 else
   log "qemu exited ${QEMU_RC}"
 fi

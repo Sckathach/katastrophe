@@ -6,6 +6,8 @@
 #
 #   tests/unit.sh     pure functions in scripts/lib.sh. No root, no network, no
 #                     VM. Under a second — run it on every edit.
+#   tests/vm.sh       boots the real image through the real vm.sh in a private
+#                     namespace. No root, 30 s. Skips if you cannot read the image.
 #   tests/guards.sh   the real launch refusals in vm.sh. Needs root; skips
 #                     politely without it. Seconds, boots nothing.
 #   tests/host.sh     host posture: qemu's uid, device ACLs, CA modes, bridge
@@ -44,6 +46,8 @@ run() { # run <label> <cmd…>
 }
 
 run "unit — lib.sh pure functions" "${HERE}/unit.sh"
+run "l2 — one address per VM, no VM to VM" "${HERE}/l2.sh"
+run "vm — throwaway VMs, booted without root" "${HERE}/vm.sh"
 run "guards — vm.sh launch refusals" "${HERE}/guards.sh"
 run "host — posture that needs no guest" "${HERE}/host.sh"
 run "gate — the live egress gate" "${HERE}/gate.sh"

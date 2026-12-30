@@ -1,4 +1,4 @@
-# agent_isolate.nft — persistent skuid-based egress drop for the agent uid.
+# agent_isolate.nft — persistent skuid-based egress drop for the kata uid.
 #
 # Load-bearing outermost rule of the sandbox. MUST persist across reboots,
 # independent of any of the scripts in this repo. Install:
@@ -20,7 +20,7 @@
 # terminal across chains — an `accept` here just exits this chain, so later
 # chains at the same hook still apply.
 #
-# qemu (AGENT_UID after `-run-with user=`) is the only host process at this uid
+# qemu (KATA_UID after `-run-with user=`) is the only host process at this uid
 # and needs no network: the guest's traffic arrives over the tap with no skuid.
 # So the drop is total. A destination list cannot work: traffic to any of the
 # host's own addresses (10.201.0.1, 127.0.0.1) leaves via `lo`. Checked by

@@ -15,7 +15,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 # shellcheck disable=SC1091
 source "${HERE}/../config.sh"
 
-# As you: a root run leaves root-owned guest/.cache + guest/build behind, which
+# As you: a root run leaves a root-owned cache behind, which
 # breaks the next build.
 [[ $EUID -ne 0 ]] || {
   echo "run as yourself, not root — 'kata build-base'" >&2
@@ -23,8 +23,9 @@ source "${HERE}/../config.sh"
 }
 
 GUEST_DIR="${REPO_ROOT}/guest"
-CACHE_DIR="${GUEST_DIR}/.cache"
-BUILD_DIR="${GUEST_DIR}/build"
+# Outside the repo: an installed copy is root-owned.
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/kata"
+BUILD_DIR="${CACHE_DIR}/build"
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-2400}" # 40 min; CUDA pulls ~3 GB
 
 usage() {
@@ -58,14 +59,14 @@ done
 
 # NoCloud keys off the volume label CIDATA, not the filename.
 ISO_TOOL=""
-for c in cloud-localds xorriso genisoimage mkisofs; do
+for c in xorriso genisoimage mkisofs; do
   command -v "$c" >/dev/null && {
     ISO_TOOL="$c"
     break
   }
 done
 [[ -n "$ISO_TOOL" ]] || {
-  echo "need one of: cloud-localds (cloud-image-utils), xorriso, genisoimage, mkisofs"
+  echo "need one of: xorriso, genisoimage, mkisofs"
   exit 1
 }
 
@@ -81,7 +82,7 @@ fix: kata up
 EOF
 
 # Check the destination now, not after the build.
-echo "[*] bases → ${VM_BASES_DIR}"
+say "[*] bases → ${VM_BASES_DIR}"
 require_storage "$VM_BASES_DIR"
 
 mkdir -p "$CACHE_DIR" "$BUILD_DIR"
@@ -107,7 +108,7 @@ expected_sha() {
   local pub
   pub="$(curl -fsSL "${UBUNTU_IMAGE_SUMS}" | awk -v f="*${UBUNTU_IMAGE_NAME}" '$2==f {print $1}')"
   [[ -n "$pub" ]] || {
-    echo "[!] could not find ${UBUNTU_IMAGE_NAME} in ${UBUNTU_IMAGE_SUMS}" >&2
+    say "[!] could not find ${UBUNTU_IMAGE_NAME} in ${UBUNTU_IMAGE_SUMS}" >&2
     exit 1
   }
   echo "$pub"
@@ -124,7 +125,7 @@ WANT="$(expected_sha)"
 ACTUAL_SHA="$(sha256sum "$IMG_CACHE" | cut -d' ' -f1)"
 
 if [[ "$ACTUAL_SHA" != "$WANT" && -z "${FRESH:-}" ]]; then
-  echo "[=] cached image ≠ the published digest (${UBUNTU_RELEASE} was probably respun) — re-downloading once, then verifying again"
+  say "[=] cached image ≠ the published digest (${UBUNTU_RELEASE} was probably respun) — re-downloading once, then verifying again"
   rm -f "$IMG_CACHE"
   fetch_image
   FRESH=1
@@ -141,7 +142,7 @@ actual:   $ACTUAL_SHA
 
 UBUNTU_IMAGE_SHA256 is pinned. If Ubuntu respun the release, the pinned image
 is gone from the 'release' symlink; otherwise this is a real integrity failure.
-fix: UBUNTU_IMAGE_BASE=https://cloud-images.ubuntu.com/releases/${UBUNTU_RELEASE}/release-YYYYMMDD   (in config.local.sh)
+fix: UBUNTU_IMAGE_BASE=https://cloud-images.ubuntu.com/releases/${UBUNTU_RELEASE}/release-YYYYMMDD   (in ${KATA_CONFIG_DIR}/config.sh)
 EOF
   else
     refuse "sha256 mismatch on a freshly downloaded image" <<EOF
@@ -158,7 +159,7 @@ fi
 if [[ -n "${UBUNTU_IMAGE_SHA256:-}" ]]; then
   echo "      sha256 pinned + verified"
 else
-  echo "      sha256 matches published SHA256SUMS (TOFU — not a pin) — to pin it, add UBUNTU_IMAGE_SHA256=$ACTUAL_SHA to config.local.sh"
+  echo "      sha256 matches published SHA256SUMS (TOFU — not a pin) — to pin it, add UBUNTU_IMAGE_SHA256=$ACTUAL_SHA to ${KATA_CONFIG_DIR}/config.sh"
 fi
 
 # --- 2. Render user-data --------------------------------------------------
@@ -167,6 +168,11 @@ SEED_DIR="${BUILD_DIR}/seed"
 rm -rf "$SEED_DIR"
 mkdir -p "$SEED_DIR"
 cp "${GUEST_DIR}/cloud-init/meta-data" "${SEED_DIR}/meta-data"
+
+# What user-data unpacks into /opt/kata.
+tar -cf "${SEED_DIR}/payload.tar" --owner=0 --group=0 \
+  -C "${GUEST_DIR}/image" provision.sh kata-home.sh claude-openrouter \
+  -C "${GUEST_DIR}/configs/agents" CLAUDE.md
 
 CUDA_CMD='[/usr/local/sbin/kata-install-cuda]'
 
@@ -186,11 +192,17 @@ def b64(p):
 ca_lines = pathlib.Path("${PROXY_CA_CERT}").read_text().strip().splitlines()
 ca = ("\n" + " " * 6).join(ca_lines)
 
+# One stanza per address a VM can get. The host picks the MAC, so it picks the
+# address, with nothing running in the guest (vm_mac/vm_ip in lib.sh).
+vms = "\n".join(
+    '          kata{0}: {{match: {{macaddress: "${VM_MAC_PREFIX}:{0:02x}"}}, dhcp4: false,'
+    ' dhcp6: false, addresses: [${HOST_IP%.*}.{0}/${PREFIX}]}}'.format(n)
+    for n in range(${VM_SLOT_FIRST}, ${VM_SLOT_LAST} + 1))
+
 tokens = {
-    "@@AGENT_UID@@":     "${AGENT_UID}",
+    "@@GUEST_UID@@":     "${GUEST_UID}",
     "@@HOST_IP@@":       "${HOST_IP}",
-    "@@VM_IP@@":         "${VM_IP}",
-    "@@PREFIX@@":        "${PREFIX}",
+    "@@VM_NETS@@":       vms,
     "@@PROXY_PORT@@":    "${PROXY_PORT}",
     "@@KEY_SENTINEL@@":  "${KEY_SENTINEL}",
     "@@FASTFETCH_VER@@": "${FASTFETCH_VER}",
@@ -219,16 +231,13 @@ echo "[3/5] packing NoCloud seed ISO"
 SEED_ISO="${BUILD_DIR}/seed.iso"
 rm -f "$SEED_ISO"
 case "$ISO_TOOL" in
-cloud-localds)
-  cloud-localds "$SEED_ISO" "${SEED_DIR}/user-data" "${SEED_DIR}/meta-data"
-  ;;
 xorriso)
   xorriso -as mkisofs -output "$SEED_ISO" -volid CIDATA -joliet -rock \
-    "${SEED_DIR}/user-data" "${SEED_DIR}/meta-data" >/dev/null 2>&1
+    "${SEED_DIR}/user-data" "${SEED_DIR}/meta-data" "${SEED_DIR}/payload.tar" >/dev/null 2>&1
   ;;
 *)
   "$ISO_TOOL" -output "$SEED_ISO" -volid CIDATA -joliet -rock \
-    "${SEED_DIR}/user-data" "${SEED_DIR}/meta-data" >/dev/null 2>&1
+    "${SEED_DIR}/user-data" "${SEED_DIR}/meta-data" "${SEED_DIR}/payload.tar" >/dev/null 2>&1
   ;;
 esac
 [[ -s "$SEED_ISO" ]] || {
@@ -271,32 +280,36 @@ QRC=$?
 set -e
 
 if [[ $QRC -eq 124 ]]; then
-  echo "[!] build boot hit the ${BOOT_TIMEOUT}s timeout — see ${SERIAL_LOG}"
+  say "[!] build boot hit the ${BOOT_TIMEOUT}s timeout — see ${SERIAL_LOG}"
   exit 1
 elif [[ $QRC -ne 0 ]]; then
-  echo "[!] qemu exited ${QRC} — see ${SERIAL_LOG}"
+  say "[!] qemu exited ${QRC} — see ${SERIAL_LOG}"
   exit 1
 fi
 
 # The last runcmd echoes this to /dev/console. Not power_state.message: that goes
 # through wall, which reaches no terminal on a headless boot.
 grep -q 'katastrophe base provisioned' "$SERIAL_LOG" || {
-  echo "[!] cloud-init did not report completion — base NOT installed."
+  say "[!] cloud-init did not report completion — base NOT installed."
   echo "    last 40 lines of ${SERIAL_LOG}:"
   tail -40 "$SERIAL_LOG"
   exit 1
 }
+# provision.sh reports a tool that failed three times instead of failing the build.
+if grep -q 'kata-provision:.*MISSING' "$SERIAL_LOG"; then
+  say "[!] not in this image: $(grep -o 'kata-provision:.*MISSING.*' "$SERIAL_LOG" | tr -d '\r' | awk '{print $NF}' | sort -u | tr '\n' ' ')— fix: kata build-base, or see ${SERIAL_LOG}"
+fi
 # Two lines are benign on every build (`cloud-init clean` removes state later
 # steps expect); filtered so the real errors stay readable.
 if grep -iE 'cloud-init.*(\[ERROR\]|Traceback|Running module .* failed)' "$SERIAL_LOG" |
   grep -qvE 'boot finished file|Failed at stage.*modules-final'; then
-  echo "[!] cloud-init reported errors during provisioning:"
+  say "[!] cloud-init reported errors during provisioning:"
   grep -inE 'cloud-init.*(\[ERROR\]|Traceback|Running module .* failed)' "$SERIAL_LOG" |
     grep -vE 'boot finished file|Failed at stage.*modules-final' | tail -20
   echo "    review ${SERIAL_LOG}; the image was still installed."
 fi
 if grep -q 'failed schema validation' "$SERIAL_LOG"; then
-  echo "[!] cloud-config failed schema validation. Detail from the guest:"
+  say "[!] cloud-config failed schema validation. Detail from the guest:"
   sed -n '/cloud-init schema/,/^$/p' "$SERIAL_LOG" | tail -20
 fi
 

@@ -56,13 +56,6 @@ cmd_status() {
   *) warn "egress    mitmproxy answered ${pstate}, expected 403 — is the addon loaded?" ;;
   esac
 
-  # Optional services: absent is a normal state, not a failure.
-  if listens "$HOST_IP" "$GIT_PORT"; then
-    ok "git       daemon ${HOST_IP}:${GIT_PORT}"
-  else
-    warn "git       no daemon on ${HOST_IP}:${GIT_PORT} — kata git up"
-  fi
-
   # The one thing no unprivileged check can prove. If sudo declines without
   # prompting, it is unknown, not red.
   if sudo -n nft list table inet agent_isolate &>/dev/null; then
@@ -73,12 +66,14 @@ cmd_status() {
     printf "%-${pad}s %s\n" "nft" "agent_isolate unknown (needs sudo) — kata doctor"
   fi
 
-  local pid
-  if pid="$(session_pid)"; then
-    ok "vm        $(state_field session) — gpu=$(state_field gpu) mem=$(state_field mem)"
-    printf "%-${pad}s %s\n" "" "qemu pid ${pid} · connect: kata ssh · stop: kata vm --stop"
-  else
-    printf "%-${pad}s %s\n" "vm" "no session running  (kata vm --ssh)"
+  local name names
+  names="$(vm_names)"
+  for name in $names; do
+    use_vm "$name"
+    ok "vm        ${name} — $(state_field ip) gpu=$(state_field gpu) mem=$(state_field mem) · kata ssh ${name} · kata vm --stop ${name}$(tmp_note)"
+  done
+  if [[ -z "$names" ]]; then
+    printf "%-${pad}s %s\n" "vm" "none running  (kata vm --ssh [NAME])"
   fi
 
   # What the kernel holds, not the .nft template: net-up.sh inserts the port

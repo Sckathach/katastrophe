@@ -7,7 +7,7 @@
 
 # --- Report output ----------------------------------------------------------
 # For the report commands (status, bases, doctor). Colour only on a terminal.
-if [[ -t 1 ]]; then
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   _C_OK=$'\033[32m' _C_WARN=$'\033[33m' _C_ERR=$'\033[31m' _C_INFO=$'\033[36m' _C_OFF=$'\033[0m'
 else
   _C_OK="" _C_WARN="" _C_ERR="" _C_INFO="" _C_OFF=""
@@ -16,6 +16,25 @@ ok() { printf '%s[ok]%s %s\n' "$_C_OK" "$_C_OFF" "$*"; }
 warn() { printf '%s[--]%s %s\n' "$_C_WARN" "$_C_OFF" "$*"; }
 err() { printf '%s[!!]%s %s\n' "$_C_ERR" "$_C_OFF" "$*"; }
 info() { printf '%s[..]%s %s\n' "$_C_INFO" "$_C_OFF" "$*"; }
+
+# say "[ok] text": a progress line, its tag coloured. No tag: a detail, dimmed.
+# Tests -t on its own stdout, so `say … >&2` looks at stderr.
+say() {
+  local tag="" c
+  if [[ ! -t 1 || -n "${NO_COLOR:-}" ]]; then
+    printf '%s\n' "$*"
+    return 0
+  fi
+  if [[ "$*" =~ ^\[(ok|[*+=!])\] ]]; then tag="${BASH_REMATCH[0]}"; fi
+  case "$tag" in
+  "[ok]" | "[+]") c=32 ;;
+  "[!]") c=33 ;;
+  "[*]") c=36 ;;
+  *) c=2 ;;
+  esac
+  if [[ -z "$tag" || "$tag" == "[=]" ]]; then tag="$*"; fi # nothing new: all dim
+  printf '\033[%sm%s\033[0m%s\n' "$c" "$tag" "${*#"$tag"}"
+}
 
 # LC_ALL=C: a French locale prints 3.1G as "3,1G".
 human_size() { LC_ALL=C numfmt --to=iec --format='%.1f' "${1:-0}" 2>/dev/null || echo "?"; }
@@ -50,7 +69,7 @@ refuse() { gate false "$1"; } # the common case: no override exists
 # model. Empty = don't care. $HOST_USER is empty outside sudo.
 _storage_root_owner() {
   case "$1" in
-  "$VM_BASES_DIR" | "$SHARED_STORAGE_DIR") echo "${HOST_USER:-}" ;;
+  "$VM_BASES_DIR") echo "${HOST_USER:-}" ;;
   *) echo "" ;;
   esac
 }
@@ -65,7 +84,7 @@ _storage_root_owner() {
 # Args: paths about to be used; only the roots they fall under are checked.
 # No args = every root.
 require_storage() {
-  local roots=("$SHARED_STORAGE_DIR" "$VM_BASES_DIR")
+  local roots=("$VM_BASES_DIR")
   local paths=("$@") p root bad=()
   ((${#paths[@]})) || paths=("${roots[@]}")
   for p in "${paths[@]}"; do
@@ -87,11 +106,10 @@ storage: refusing to continue.
 
 ${uniq}
 
-Both trees are yours and never the agent's: the image is parsed as root
-(threat: base-poisoning), the shared tree is what the git daemon serves.
+It is yours and never the agent's: the image is parsed as root
+(threat: base-poisoning).
 
 fix: sudo install -d -m 700 -o ${HOST_USER:-\$USER} ${VM_BASES_DIR}
-     sudo install -d -m 755 -o ${HOST_USER:-\$USER} ${SHARED_STORAGE_DIR}
 EOF
   exit 1
 }
@@ -113,23 +131,95 @@ _storage_root_check() {
 }
 
 # --- Process liveness ------------------------------------------------------
-# Never `kill -0`: qemu runs as the agent uid, so kill(2) from your uid is EPERM
-# and a live session reads as dead — while root, where it succeeds, disagrees.
-# /proc has no such asymmetry. It cannot see pid reuse; callers pair it with the
+# Never `kill -0` by its exit status: qemu runs as the kata uid, so kill(2) from
+# your uid is EPERM and a live session reads as dead, while root disagrees. It cannot see pid reuse; callers pair it with the
 # session's rundir.
 pid_alive() {
   local p="${1:-}"
   [[ "$p" =~ ^[0-9]+$ ]] || return 1
-  [[ -d "/proc/${p}" ]]
+  if [[ -d "/proc/${p}" ]]; then return 0; fi
+  # With hidepid, /proc has no entry for another user's process: here EPERM is
+  # the proof that it exists.
+  [[ "$(LC_ALL=C kill -0 "$p" 2>&1 || true)" == *"not permitted"* ]]
 }
 
 # --- Session state file ----------------------------------------------------
+# One VM per home volume, named after it: $VM_RUN_ROOT/NAME.json, world-readable,
+# paths and scalars only. use_vm selects the one everything below reads.
+use_vm() { VM_STATE_FILE="${VM_RUN_ROOT}/${1}.json"; }
+
+valid_name() {
+  if [[ ! "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
+    refuse "bad name '$1'" <<EOF
+lowercase letters, digits, - and _, at most 32, not starting with - or _
+EOF
+  fi
+  return 0
+}
+
+vm_names() { # every running VM, one per line
+  local f
+  for f in "$VM_RUN_ROOT"/*.json; do
+    if [[ -e "$f" ]] && (VM_STATE_FILE="$f" && session_alive); then basename "$f" .json; fi
+  done
+  return 0
+}
+
+# The VM a command means: the name given, else the only one running, else the
+# default volume's.
+pick_vm() {
+  local name="${1:-}" live
+  if [[ -z "$name" ]]; then
+    live="$(vm_names)"
+    if [[ -z "$live" ]] || grep -qxF -- "$VM_VOLUME" <<<"$live"; then
+      name="$VM_VOLUME"
+    elif [[ "$live" == *$'\n'* ]]; then
+      refuse "several VMs are running, name one" <<<"$live"
+    else
+      name="$live"
+    fi
+  fi
+  valid_name "$name"
+  echo "$name"
+}
+
+# --- Slots ------------------------------------------------------------------
+vm_ip() { echo "${HOST_IP%.*}.${1}"; }
+vm_mac() { printf '%s:%02x\n' "$VM_MAC_PREFIX" "$1"; }
+vm_tap() { echo "kata-${1}"; }
+
+# The default volume always gets the first slot, so ~/.ssh/config can name its
+# address. A state file with no pid is a VM still booting: its slot is taken.
+free_slot() { # $1 = VM name; call under the $VM_RUN_ROOT/.lock flock
+  local n f taken=" "
+  for f in "$VM_RUN_ROOT"/*.json; do
+    [[ -e "$f" ]] || continue
+    if [[ -z "$(VM_STATE_FILE="$f" && state_field pid)" ]] || (VM_STATE_FILE="$f" && session_alive); then
+      taken+="$(VM_STATE_FILE="$f" && state_field slot) "
+    fi
+  done
+  for ((n = VM_SLOT_FIRST; n <= VM_SLOT_LAST; n++)); do
+    if [[ "$1" == "$VM_VOLUME" && $n -gt $VM_SLOT_FIRST ]]; then break; fi
+    if [[ "$1" != "$VM_VOLUME" && $n -eq $VM_SLOT_FIRST ]]; then continue; fi
+    if [[ "$taken" != *" $n "* ]]; then
+      echo "$n"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The agent_l2 element of a slot: this tap may only send as this MAC and address.
+l2_element() { echo "{ \"$(vm_tap "$1")\" . $(vm_mac "$1") . $(vm_ip "$1") }"; }
+l2_allow() { nft add element bridge agent_l2 vms "$(l2_element "$1")"; }
+l2_forget() { nft delete element bridge agent_l2 vms "$(l2_element "$1")" 2>/dev/null || true; }
+
 # The one reader of $VM_STATE_FILE. Two readers of one file eventually disagree.
 #
 # Null-test explicitly, not `.[$k] // empty`: jq's `//` also fires on `false`,
 # so `gpu: false` would read back as "" (unknown).
 state_field() {
-  [[ -r "$VM_STATE_FILE" ]] || return 0
+  [[ -r "${VM_STATE_FILE:-}" ]] || return 0
   jq -r --arg k "$1" 'if .[$k] == null then empty else .[$k] end' "$VM_STATE_FILE" 2>/dev/null || true
 }
 
@@ -142,6 +232,12 @@ session_alive() {
   pid_alive "$p" || return 1
   rd="$(state_field rundir)"
   if [[ -n "$rd" ]]; then [[ -d "$rd" ]] || return 1; fi
+  return 0
+}
+
+# For a VM of `kata vm --tmp`, said wherever it is listed.
+tmp_note() {
+  if [[ "$(state_field tmp)" == true ]]; then echo " (throwaway: deleted at poweroff)"; fi
   return 0
 }
 
@@ -232,7 +328,7 @@ base_meta_write() {
   local name="$1" meta ver created ca
   meta="$(base_meta_path "$name")"
   if ! command -v jq >/dev/null 2>&1; then
-    echo "[!] jq missing — image '${name}' saved without version metadata" >&2
+    say "[!] jq missing — image '${name}' saved without version metadata" >&2
     return 0
   fi
   ver=$(($(base_version "$name") + 1))

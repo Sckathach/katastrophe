@@ -45,17 +45,17 @@ cmd_doctor() {
   need qemu-img "qemu-img / qemu-utils"
   need nft nftables
   need podman "podman (runs the mitmproxy container)"
-  need git "git (project interchange + git daemon)"
+  need git "git (kata install)"
   need jq "jq (base metadata, session state)"
 
   local got
-  got="$(id -u "$AGENT_USER" 2>/dev/null || true)"
-  if [[ "$got" == "$AGENT_UID" ]]; then
-    ok "user '${AGENT_USER}' exists (uid ${got})"
+  got="$(id -u "$KATA_USER" 2>/dev/null || true)"
+  if [[ "$got" == "$KATA_UID" ]]; then
+    ok "user '${KATA_USER}' exists (uid ${got})"
   elif [[ -n "$got" ]]; then
-    hard 0 "" "user '${AGENT_USER}' has uid ${got}, expected ${AGENT_UID} (set AGENT_UID, or recreate the user)"
+    hard 0 "" "user '${KATA_USER}' has uid ${got}, expected ${KATA_UID} (set KATA_UID, or recreate the user)"
   else
-    hard 0 "" "user '${AGENT_USER}' missing — sudo useradd -u ${AGENT_UID} -m ${AGENT_USER}"
+    hard 0 "" "user '${KATA_USER}' missing — sudo useradd -u ${KATA_UID} -M -d /nonexistent -s /usr/bin/nologin ${KATA_USER}"
   fi
 
   # Allowed to prompt: "unknown" is useless in a preflight. Separate "not

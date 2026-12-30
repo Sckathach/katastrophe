@@ -16,13 +16,13 @@
 # NOT `sudo env …`, and this cost a run: this script is already root, and **sudo
 # inside a sudo'd process rewrites SUDO_USER to root**. $HOST_USER is derived
 # from SUDO_USER, so the nested call flipped it from you to root and
-# require_storage refused the temp bases dir ("owned by 'sckathach', expected
+# require_storage refused the temp bases dir ("owned by you, expected
 # 'root'") before any guard under test could run. Worth remembering outside the
 # tests too: anything that re-sudoes from a root context loses the invoking user.
 #
 # Invariants:
 #   E1  no bridge                    → refuse
-#   E2  no agent_vm table            → refuse (not automated; see the skip)
+#   E2  no agent_vm table            → refuse (tests/vm.sh, in a namespace)
 #   E3  proxy port with nothing on it → refuse
 #   E4  proxy answers, but not 403   → refuse. The sandbox would otherwise have
 #                                      UNFILTERED egress with every structural
@@ -30,8 +30,8 @@
 #   E5  the live gate denies an unallowed host (positive control)
 #   B1  an image trusting a different mitmproxy CA → refuse
 #   V1  a missing home volume → refuse
-#   W4  the agent uid cannot write $VM_BASES_DIR  (threat: base-poisoning)
-#   I1  the agent uid cannot reach host loopback   (threat: agent-isolate)
+#   W4  the kata uid cannot write $VM_BASES_DIR  (threat: base-poisoning)
+#   I1  the kata uid cannot reach host loopback   (threat: agent-isolate)
 #   I2  ... nor the host's bridge IP
 #   I3  ... nor the internet
 set -uo pipefail
@@ -60,26 +60,33 @@ fi
 section "an escaped qemu reaches nothing (I, threat: agent-isolate)"
 isolate_probe() { # <ip> <port> -> dropped | reached
   local out rc
-  out="$(setpriv --reuid="$AGENT_UID" --regid="$AGENT_UID" --clear-groups \
+  out="$(setpriv --reuid="$KATA_UID" --regid="$KATA_UID" --clear-groups \
     timeout 3 bash -c ": >/dev/tcp/$1/$2" 2>&1)"
   rc=$?
   if ((rc == 124)) || [[ $out == *"not permitted"* ]]; then echo dropped; else echo reached; fi
 }
-is I1 "the agent uid cannot reach host loopback" dropped "$(isolate_probe 127.0.0.1 1)"
+is I1 "the kata uid cannot reach host loopback" dropped "$(isolate_probe 127.0.0.1 1)"
 if ip -o addr show dev "$BRIDGE" 2>/dev/null | grep -q " ${HOST_IP}/"; then
-  is I2 "the agent uid cannot reach the bridge IP" dropped "$(isolate_probe "$HOST_IP" 1)"
+  is I2 "the kata uid cannot reach the bridge IP" dropped "$(isolate_probe "$HOST_IP" 1)"
 else
-  skip I2 "the agent uid cannot reach the bridge IP" "no ${HOST_IP} on ${BRIDGE}: kata up"
+  skip I2 "the kata uid cannot reach the bridge IP" "no ${HOST_IP} on ${BRIDGE}: kata up"
 fi
 if timeout 3 bash -c ': >/dev/tcp/1.1.1.1/443' 2>/dev/null; then
-  is I3 "the agent uid cannot reach the internet" dropped "$(isolate_probe 1.1.1.1 443)"
+  is I3 "the kata uid cannot reach the internet" dropped "$(isolate_probe 1.1.1.1 443)"
 else
-  skip I3 "the agent uid cannot reach the internet" "root cannot reach 1.1.1.1:443 either"
+  skip I3 "the kata uid cannot reach the internet" "root cannot reach 1.1.1.1:443 either"
 fi
 
 section "launch guards (E, B, V, W)"
-if session_pid >/dev/null; then
-  for i in "${GUARD_IDS[@]}"; do skip "$i" "vm.sh launch guard" "a session is running; vm.sh refuses a second"; done
+if [[ -n "$(vm_names)" ]]; then
+  for i in "${GUARD_IDS[@]}"; do skip "$i" "vm.sh launch guard" "a VM is running; these need a quiet host"; done
+  report
+  exit $?
+fi
+
+# Without the bridge and the gate, vm.sh refuses everything for that reason.
+if [[ "$(proxy_state)" == down ]]; then
+  for i in "${GUARD_IDS[@]}"; do skip "$i" "vm.sh launch guard" "the proxy is down: kata up"; done
   report
   exit $?
 fi
@@ -151,12 +158,6 @@ section "egress preflight (E)"
 deny E1 "a missing bridge is refused" "bridge .* is missing" -- \
   vm BRIDGE=kata-no-such-br0
 
-# E2 is deliberately NOT automated. Faking a missing agent_vm table means
-# deleting the live one (kata down), which is destructive to whatever else is
-# using the sandbox — and a test that tears down your network to prove a point
-# is a test you disable. Covered by hand: `kata down && kata vm`.
-skip E2 "a missing agent_vm table is refused" "would require tearing down the live gate"
-
 deny E3 "a proxy port with nothing on it is refused" "nothing is listening" -- \
   vm PROXY_PORT=9
 
@@ -214,13 +215,13 @@ section "the agent cannot reach what protects you from it (W4)"
 # `runuser`, not `sudo -u`: see the header. sudo from a root context rewrites
 # SUDO_USER, and everything downstream that derives $HOST_USER from it then gets
 # the wrong answer, several layers away from the cause.
-if ! id -u "$AGENT_USER" >/dev/null 2>&1; then
-  skip W4 "the agent uid cannot write VM bases" "no ${AGENT_USER} user on this host"
+if ! id -u "$KATA_USER" >/dev/null 2>&1; then
+  skip W4 "the kata uid cannot write VM bases" "no ${KATA_USER} user on this host"
 elif [[ ! -d "$VM_BASES_DIR" ]]; then
-  skip W4 "the agent uid cannot write VM bases" "${VM_BASES_DIR} does not exist yet"
+  skip W4 "the kata uid cannot write VM bases" "${VM_BASES_DIR} does not exist yet"
 else
-  deny W4 "the agent uid cannot write VM bases" "permission denied" -- \
-    runuser -u "$AGENT_USER" -- touch "${VM_BASES_DIR}/kata-test-poison.qcow2"
+  deny W4 "the kata uid cannot write VM bases" "permission denied" -- \
+    runuser -u "$KATA_USER" -- touch "${VM_BASES_DIR}/kata-test-poison.qcow2"
   # Positive control: the refusal above is about the AGENT, not about the
   # directory being unwritable by everyone (which would also pass, while meaning
   # bases are broken rather than protected).

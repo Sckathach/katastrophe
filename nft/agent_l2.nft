@@ -1,0 +1,21 @@
+# agent_l2.nft — ties each VM's tap to the MAC and address it was given. Loaded
+# by net-up.sh; vm.sh adds one element per VM (l2_allow in lib.sh).
+#
+# The proxy tells VMs apart by address, and guest root can set any address: only
+# the host can say which one belongs to which tap. VMs cannot reach each other
+# either: their ports are `isolated` (vm.sh). Checked by tests/l2.sh.
+destroy table bridge agent_l2
+
+table bridge agent_l2 {
+    set vms {
+        type ifname . ether_addr . ipv4_addr
+    }
+    chain prerouting {
+        type filter hook prerouting priority -300; policy accept;
+        iifname != "kata-*" accept
+        iifname . ether saddr . ip saddr @vms accept
+        iifname . ether saddr . arp saddr ip @vms accept
+        # The rest: spoofed, IPv6, VLAN-tagged.
+        drop
+    }
+}

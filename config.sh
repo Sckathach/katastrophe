@@ -2,33 +2,47 @@
 # live in scripts/lib.sh, sourced below, so scripts `source ../config.sh` and
 # never touch lib.sh directly.
 #
-# Every value is `${VAR:-default}`: an exported variable or config.local.sh
-# (gitignored) overrides it.
+# Every value is `${VAR:-default}`: an exported variable or
+# ~/.config/kata/config.sh overrides it.
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/scripts/lib.sh"
 
+# You, even under sudo: owner of the you-side trees and of the config below.
+HOST_USER="${HOST_USER:-${SUDO_USER:-${USER:-}}}"
+
+# Yours, outside this repo so that it survives without it:
+#   config.sh   overrides of this file     env   KEY=value tokens, 0600
+# Through getent, not $HOME: under sudo that is root's.
+KATA_CONFIG_DIR="${KATA_CONFIG_DIR:-$(getent passwd "${HOST_USER:-root}" | cut -d: -f6 || true)/.config/kata}"
+
 # Sourced FIRST, so everything derived below is derived from your values. Its
 # own lines must use the `:-` form too, or they silently beat the environment
 # (tests/unit.sh C1). if-block, not `&& source`: that fails `set -e` when absent.
-if [[ -f "${REPO_ROOT}/config.local.sh" ]]; then
+if [[ -f "${KATA_CONFIG_DIR}/config.sh" ]]; then
   # shellcheck disable=SC1091
-  source "${REPO_ROOT}/config.local.sh"
+  source "${KATA_CONFIG_DIR}/config.sh"
 fi
 
-# The host user qemu drops to and agent_isolate's skuid drop keys on, so an
-# escape lands somewhere already fenced. The guest's agent takes the same uid,
-# which is also the owner `kata vol new` stages the seed as.
-AGENT_UID="${AGENT_UID:-1001}"
-AGENT_USER="${AGENT_USER:-agent}"
+# HOST account qemu drops to; agent_isolate drops everything this uid sends, so
+# an escape lands fenced. Nothing else may run as it.
+KATA_UID="${KATA_UID:-1001}"
+KATA_USER="${KATA_USER:-kata}"
 
-# The guest takes VM_IP statically; there is no DHCP server on the bridge.
+# GUEST account, and the owner of every file on a home volume: changing the uid
+# orphans existing volumes. Not the host's `agent` user, which has another uid.
+GUEST_UID="${GUEST_UID:-1001}"
+GUEST_USER="${GUEST_USER:-agent}"
+
+# No DHCP server on the bridge. A VM gets a slot n, hence the address
+# ${HOST_IP%.*}.n, the MAC VM_MAC_PREFIX:n and the tap kata-n; the image knows
+# every MAC in the range, so changing these three needs a rebuild.
+VM_SLOT_FIRST="${VM_SLOT_FIRST:-10}"
+VM_SLOT_LAST="${VM_SLOT_LAST:-25}"
+VM_MAC_PREFIX="${VM_MAC_PREFIX:-52:54:00:6b:61}"
 BRIDGE="${BRIDGE:-virbr-agent}"
 HOST_IP="${HOST_IP:-10.201.0.1}"
-VM_IP="${VM_IP:-10.201.0.10}"
-# The guest NIC, created by vm.sh (≤15 chars). One session at a time, one tap.
-VM_TAP="${VM_TAP:-tap-agent}"
 PREFIX="${PREFIX:-24}"
 
 # --- Host services the sandbox talks to -----------------------------------
@@ -58,26 +72,20 @@ KEY_SENTINEL="${KEY_SENTINEL:-sk-kata}"
 
 # Adding a provider is three edits: a name here, UPSTREAM_KEYS in addon.py, and
 # an allowlist.py entry (the allowlist runs first).
-UPSTREAM_API_KEYS="${UPSTREAM_API_KEYS:-ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY}"
+UPSTREAM_API_KEYS="${UPSTREAM_API_KEYS:-ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY GITHUB_TOKEN}"
 
-# Root-owned 0600 KEY=value file, parsed (never sourced) by net-up.sh. Not your
-# shell: sudo's env_reset strips exported keys.
-UPSTREAM_KEYS_FILE="${UPSTREAM_KEYS_FILE:-${PROXY_ETC_DIR}/upstream-keys}"
+# KEY=value, 0600, yours: parsed, never sourced, by net-up.sh, which is root.
+# Not your shell: sudo strips exported keys (docs/sudo-and-env.md).
+UPSTREAM_KEYS_FILE="${UPSTREAM_KEYS_FILE:-${KATA_CONFIG_DIR}/env}"
 
 # A basename under ~/.ssh, not a path: ssh.sh resolves it as you, vol.sh as
 # root, each against the right home. Named keys need `-i`, which ssh.sh passes.
 # Generate with:  ssh-keygen -t ed25519 -f ~/.ssh/kata -C kata
 KATA_SSH_KEY_NAME="${KATA_SSH_KEY_NAME:-kata}"
 
-# git daemon, as you, serving the bare repos under SHARED_SRC_DIR (git-serve.sh).
-GIT_PORT="${GIT_PORT:-9418}"
-GIT_RUN_DIR="${GIT_RUN_DIR:-${XDG_RUNTIME_DIR:-/tmp}/katastrophe}"
-GIT_DAEMON_PID="${GIT_DAEMON_PID:-${GIT_RUN_DIR}/git-daemon.pid}"
-GIT_MAX_INPUT="${GIT_MAX_INPUT:-268435456}" # 256M cap on one agent push
-
 # Ports the sandbox may reach on HOST_IP — the only source for the nft accepts
-# net-up.sh inserts. Must stay after the individual port vars.
-SANDBOX_HOST_PORTS="${SANDBOX_HOST_PORTS:-$PROXY_PORT $GIT_PORT}"
+# net-up.sh inserts. To add a host service, append its port.
+SANDBOX_HOST_PORTS="${SANDBOX_HOST_PORTS:-$PROXY_PORT}"
 
 # --- Guest image (Ubuntu 24.04 cloud image, built by build-base.sh) -------
 # With UBUNTU_IMAGE_SHA256 set the download is pinned; without it, it is checked
@@ -109,6 +117,9 @@ VM_VOLUMES_DIR="${VM_VOLUMES_DIR:-${VM_IMAGES_DIR}/volumes}"
 VM_VOLUME="${VM_VOLUME:-main}" # what `kata vm` attaches without --vol
 VM_VOLUME_SIZE="${VM_VOLUME_SIZE:-400G}" # sparse: costs only what is written
 HOME_LABEL="${HOME_LABEL:-agent-home}"
+# `kata vm --tmp`: smaller, because several run next to the main one.
+VM_TMP_VOLUME_SIZE="${VM_TMP_VOLUME_SIZE:-50G}"
+VM_TMP_MEM="${VM_TMP_MEM:-8G}"
 
 # threat: qemu-device-surface. 26 device types without these, 14 with (qtree).
 # Shared by vm.sh and build-base.sh so the two cannot drift. smm=off is the one
@@ -132,9 +143,6 @@ VM_SMP="${VM_SMP:-10}"
 # host / — data belongs on the home volume, so growing this buys nothing.
 VM_DISK_SIZE="${VM_DISK_SIZE:-40G}"
 
-# The session registry: world-readable, paths and scalars only.
-VM_STATE_FILE="${VM_STATE_FILE:-${VM_RUN_ROOT}/current.json}"
-
 # --- GPU passthrough (VFIO) -----------------------------------------------
 # Empty = autodetect the first NVIDIA VGA/3D device.
 GPU_PCI_ADDR="${GPU_PCI_ADDR:-}"
@@ -143,16 +151,3 @@ VFIO_MODPROBE_CONF="${VFIO_MODPROBE_CONF:-/etc/modprobe.d/kata-vfio.conf}"
 VFIO_MKINITCPIO_CONF="${VFIO_MKINITCPIO_CONF:-/etc/mkinitcpio.conf.d/kata-vfio.conf}"
 # Only if the guest driver will not initialise the card (docs/gpu.md).
 GPU_ROMFILE="${GPU_ROMFILE:-}"
-
-# --- Storage --------------------------------------------------------------
-# The ownership classes ARE the security model:
-#   root, written by qemu as the agent  VM_VOLUMES_DIR      the guest's /home/agent
-#   you rw / agent ro (git daemon)      SHARED_STORAGE_DIR  git interchange
-#   you rw / agent none                 VM_BASES_DIR        threat: base-poisoning
-# Bridged only by the `kata project` git interchange, never a shared-writable path.
-SHARED_STORAGE_DIR="${SHARED_STORAGE_DIR:-/var/lib/agent-shared}"
-SHARED_SRC_DIR="${SHARED_SRC_DIR:-${SHARED_STORAGE_DIR}/src}"
-
-# You, even under sudo: owner of the you-side trees.
-HOST_USER="${HOST_USER:-${SUDO_USER:-${USER:-}}}"
-

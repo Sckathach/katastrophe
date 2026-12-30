@@ -13,10 +13,9 @@ show you — a booted VM looks identical in the good and bad case.
     1. the gate judges the host it will CONNECT to, never the Host: header
     2. the key swap fires if and only if the client presented the sentinel
 
-(1) was a real bypass, fixed 2026-09-13: the addon read `request.pretty_host`,
-which prefers the client's `Host` header, so `curl -x $PROXY -H 'Host: pypi.org'
-http://127.0.0.1:18081/` was allowed and delivered. The stub below therefore
-does NOT define `pretty_host` at all — a regression to it is an AttributeError
+For (1), `request.pretty_host` prefers the client's `Host` header, so judging it
+lets `curl -x $PROXY -H 'Host: pypi.org' http://127.0.0.1:18081/` through. The
+stub below therefore does NOT define `pretty_host` at all — a regression to it is an AttributeError
 here rather than a silent hole in production.
 
 Everything else in the addon is a lookup. The sentinel condition is what keeps an
@@ -32,6 +31,7 @@ VM either, because the bad case looks like success. So it gets a test.
 
 from __future__ import annotations
 
+import base64
 import os
 import sys
 import types
@@ -79,6 +79,7 @@ os.environ.setdefault("KATA_KEY_SENTINEL", "sk-kata")
 os.environ["OPENROUTER_API_KEY"] = "sk-or-REAL"
 os.environ["ANTHROPIC_API_KEY"] = "sk-ant-REAL"
 os.environ["GEMINI_API_KEY"] = "AIza-REAL"
+os.environ["GITHUB_TOKEN"] = "gh-REAL"
 os.environ.pop("OPENAI_API_KEY", None)  # the "configured nowhere" case
 
 import addon  # noqa: E402
@@ -97,10 +98,12 @@ class _Flow:
     rather than something that could happen by omission.
     """
 
-    def __init__(self, url: str, headers: dict | None = None, method: str = "GET", stream: bool = False):
+    def __init__(self, url: str, headers: dict | None = None, method: str = "GET", stream: bool = False, client: str = "10.201.0.11"):
+        self.client_conn = types.SimpleNamespace(peername=(client, 40000))
         parts = urlparse(url)
         hdrs = dict(headers or {})
         self.request = types.SimpleNamespace(
+            scheme=parts.scheme,
             host=parts.hostname,  # the destination: request line / CONNECT authority
             host_header=hdrs.get("Host", parts.netloc),  # the claim (may carry :port)
             method=method,
@@ -124,8 +127,8 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         FAILS.append(name)
 
 
-def run(url: str, headers: dict | None = None, method: str = "GET") -> _Flow:
-    f = _Flow(url, headers, method)
+def run(url: str, headers: dict | None = None, method: str = "GET", client: str = "10.201.0.11") -> _Flow:
+    f = _Flow(url, headers, method, client=client)
     addon.Egress().requestheaders(f)
     return f
 
@@ -156,6 +159,9 @@ import allowlist  # noqa: E402  (after the stub, like addon)
 check("the default profile is the narrow-ish one", allowlist.PROFILE == "swe")
 check("a model registry is NOT in swe", not allowlist.allowed("huggingface.co"))
 check("...and IS in research", "huggingface.co" in allowlist.hosts("research"))
+check("hf.co is listed, not wildcarded", ".hf.co" not in allowlist.hosts("research"))
+# ("a.example") is a str, not a tuple: the matcher would iterate its letters.
+check("every group is a tuple", all(isinstance(g, tuple) for g in allowlist.GROUPS.values()))
 check("the local profile is apt and nothing else", allowlist.hosts("local") == allowlist.GROUPS["system"])
 
 # Matching is literal + ".suffix", which retires a class of bug rather than an
@@ -314,6 +320,52 @@ check(
     str(dict(f.request.query)),
 )
 
+print("\nkey swap — GitHub")
+GH = "https://github.com"
+
+
+def basic(password: str) -> str:
+    return "Basic " + base64.b64encode(f"kata:{password}".encode()).decode()
+
+
+f = run(f"{GH}/o/r.git/git-receive-pack", {"Authorization": basic("sk-kata")}, "POST")
+check("git's Basic password is swapped, the user kept", f.request.headers["Authorization"] == basic("gh-REAL"))
+f = run(f"{GH}/x", {"Authorization": "token sk-kata"})
+check("an API token is swapped", f.request.headers["Authorization"] == "token gh-REAL")
+f = run(f"{GH}/x", {"Authorization": basic("someone-elses")})
+check("another password is NOT touched", f.request.headers["Authorization"] == basic("someone-elses"))
+f = run(f"{GH}/x", {"Authorization": "Basic %%%"})
+check("a malformed Basic header is left alone", f.request.headers["Authorization"] == "Basic %%%")
+for ip in ("10.201.0.1", "127.0.0.1", "10.201.1.11"):
+    f = run(f"{GH}/x", {"Authorization": "token sk-kata"}, client=ip)
+    check(f"no key for a client that is not a VM ({ip})", rejected(f, 403, b"only for the VMs"))
+    f = run(f"{GH}/x", {"Authorization": "token my-own"}, client=ip)
+    check(f"its own credential passes ({ip})", f.response is None)
+f = run("http://openrouter.ai/api", {"Authorization": "Bearer sk-kata"})
+check("no key is ever sent over http", rejected(f, 403, b"https") and f.request.headers["Authorization"] == "Bearer sk-kata")
+
+print("\npush — to github.com with our token only")
+PUSH = "https://github.com/me/r.git/git-receive-pack"
+f = run(PUSH, {"Authorization": basic("sk-kata")}, "POST")
+check("a push leaves with our token", f.response is None and f.request.headers["Authorization"] == basic("gh-REAL"))
+f = run(PUSH, {"Authorization": basic("attackers-token")}, "POST")
+check("a push with any other credential is refused", rejected(f, 403, b"read-only"))
+check("...and one with none", rejected(run(PUSH, method="POST"), 403, b"read-only"))
+f = run(PUSH, {"Authorization": basic("sk-kata")}, "POST", client="10.201.0.1")
+check("...and one from outside the VMs", rejected(f, 403, b"only for the VMs"))
+f = run(PUSH.replace("https", "http"), {"Authorization": basic("sk-kata")}, "POST")
+check("...and one over http", rejected(f, 403, b"https"))
+f = run("https://github.com/me/r/issues", {"Authorization": basic("sk-kata")}, "POST")
+check("the sentinel opens nothing but the push", rejected(f, 403, b"read-only"))
+f = run("https://codeberg.org/me/r.git/git-receive-pack", {"Authorization": basic("sk-kata")}, "POST")
+check("...and on no other forge", rejected(f, 403, b"read-only"))
+f = run("https://api.github.com/gists", {"Authorization": "token sk-kata"}, "POST")
+check("the GitHub API stays read-only", rejected(f, 403, b"read-only"))
+token = os.environ.pop("GITHUB_TOKEN")
+f = run(PUSH, {"Authorization": basic("sk-kata")}, "POST")
+check("without GITHUB_TOKEN there is no push", rejected(f, 502, b"GITHUB_TOKEN"))
+os.environ["GITHUB_TOKEN"] = token
+
 print("\nmissing key")
 f = run("https://api.openai.com/v1/chat/completions", {"Authorization": "Bearer sk-kata"})
 check(
@@ -332,7 +384,7 @@ print("\nlogs leak no values")
 joined = "\n".join(_mitm.ctx.log.lines)
 check(
     "no real key value appears in any log line",
-    not any(v in joined for v in ("sk-or-REAL", "sk-ant-REAL", "AIza-REAL")),
+    not any(v in joined for v in ("sk-or-REAL", "sk-ant-REAL", "AIza-REAL", "gh-REAL")),
 )
 check("swaps are logged by env-var name", "KEYSWAP openrouter.ai <- OPENROUTER_API_KEY" in joined)
 

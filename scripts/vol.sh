@@ -3,7 +3,7 @@
 #
 #   new NAME [SIZE]   create, format and seed one (default $VM_VOLUME_SIZE, sparse)
 #   grow NAME SIZE    make it bigger; the guest grows the fs at the next boot
-#   ls                list them, with the one a running session has attached
+#   ls                list them, with those a running VM has attached
 #   rm NAME           delete one (refused while attached)
 #
 # The host formats a volume once and never mounts it: everything in it after
@@ -33,17 +33,6 @@ configs/npm/npmrc|.npmrc|644
 configs/fastfetch/config.jsonc|.config/fastfetch/config.jsonc|644
 configs/fastfetch/logo.ans|.config/fastfetch/logo.ans|644
 configs/fastfetch/word.txt|.config/fastfetch/word.txt|644
-configs/agents/AGENTS.md|.agents/AGENTS.md|644
-configs/agents/TOOLS.md|.agents/TOOLS.md|644
-EOF
-}
-
-# Every agent CLI reads its instructions under a different name; all point at
-# the one ~/.agents/AGENTS.md.   link path | target (relative to the home)
-seed_link_rows() {
-  cat <<EOF
-.claude/CLAUDE.md|.agents/AGENTS.md
-.codex/AGENTS.md|.agents/AGENTS.md
 EOF
 }
 
@@ -52,29 +41,9 @@ EOF
 chown_chain() {
   local home="$1" dir="$2"
   while [[ "$dir" == "$home"/* ]]; do
-    chown "${AGENT_USER}:${AGENT_USER}" "$dir"
+    chown "${GUEST_UID}:${GUEST_UID}" "$dir"
     dir="$(dirname "$dir")"
   done
-  return 0
-}
-
-# Links must be RELATIVE: created here in a staging dir, resolved in the guest
-# as /home/agent/…. An absolute target dangles in one of the two.
-seed_links() {
-  local home="$1" link target from dir up rel c
-  while IFS='|' read -r link target; do
-    from="${home}/${link}"
-    dir="$(dirname "$link")"
-    up=""
-    if [[ "$dir" != "." ]]; then
-      for c in ${dir//\// }; do up+="../"; done
-    fi
-    rel="${up}${target}"
-    install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 755 "$(dirname "$from")"
-    chown_chain "$home" "$(dirname "$from")"
-    ln -sfn "$rel" "$from"
-    chown -h "${AGENT_USER}:${AGENT_USER}" "$from"
-  done < <(seed_link_rows)
   return 0
 }
 
@@ -91,33 +60,24 @@ seed_ssh_key() {
     fi
   done
   if [[ -z "$pub" ]]; then
-    echo "[!] no ssh public key for ${HOST_USER} — kata ssh will ask for the guest password" >&2
+    say "[!] no ssh public key for ${HOST_USER} — kata ssh will ask for the guest password" >&2
     return 0
   fi
-  install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 700 "${home}/.ssh"
-  install -o "$AGENT_USER" -g "$AGENT_USER" -m 600 "$pub" "${home}/.ssh/authorized_keys"
+  install -d -o "$GUEST_UID" -g "$GUEST_UID" -m 700 "${home}/.ssh"
+  install -o "$GUEST_UID" -g "$GUEST_UID" -m 600 "$pub" "${home}/.ssh/authorized_keys"
   return 0
 }
 
-# The dotfiles, the agent-CLI links and your public key, into a fresh dir.
+# The dotfiles and your public key, into a fresh dir.
+# CLAUDE.md is the image's: guest/image/kata-home.sh links it at boot.
 seed_into() {
   local home="$1" src dst mode
   while IFS='|' read -r src dst mode; do
     [[ -f "${REPO_ROOT}/guest/${src}" ]] || die "missing source config: guest/${src}"
-    install -D -o "$AGENT_USER" -g "$AGENT_USER" -m "$mode" "${REPO_ROOT}/guest/${src}" "${home}/${dst}"
+    install -D -o "$GUEST_UID" -g "$GUEST_UID" -m "$mode" "${REPO_ROOT}/guest/${src}" "${home}/${dst}"
     chown_chain "$home" "$(dirname "${home}/${dst}")"
   done < <(seed_rows)
-  seed_links "$home"
   seed_ssh_key "$home"
-  return 0
-}
-
-valid_name() {
-  if [[ ! "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; then
-    refuse "bad volume name '$1'" <<EOF
-lowercase letters, digits, - and _, at most 32, not starting with - or _
-EOF
-  fi
   return 0
 }
 
@@ -129,10 +89,7 @@ as_root() {
   return 0
 }
 
-attached() { # the volume a running session holds, or empty
-  if session_alive; then state_field vol; fi
-  return 0
-}
+attached() { (use_vm "$1" && session_alive); } # does a running VM hold volume $1?
 
 cmd_new() {
   as_root
@@ -154,21 +111,20 @@ EOF
   # mounting anything. The staged files are agent-owned, and uids carry over.
   STAGE="$(mktemp -d)" PARTIAL="${f}.tmp" # globals: the trap outlives this function
   trap 'rm -rf "$STAGE"; rm -f "$PARTIAL"' EXIT
-  install -d -o "$AGENT_USER" -g "$AGENT_USER" -m 755 "${STAGE}/home"
+  install -d -o "$GUEST_UID" -g "$GUEST_UID" -m 755 "${STAGE}/home"
   seed_into "${STAGE}/home"
 
   truncate -s "$size" "${f}.tmp"
   chmod 600 "${f}.tmp"
   mkfs.ext4 -q -L "$HOME_LABEL" -d "${STAGE}/home" \
-    -E "root_owner=$(id -u "$AGENT_USER"):$(id -g "$AGENT_USER")" "${f}.tmp"
+    -E "root_owner=${GUEST_UID}:${GUEST_UID}" "${f}.tmp"
   mv -f "${f}.tmp" "$f"
   PARTIAL=""
-  echo "[ok] volume ${name}: ${size}, sparse, seeded — use: kata vm --ssh --vol ${name}"
+  say "[ok] volume ${name}: ${size}, sparse, seeded — use: kata vm --ssh ${name}"
 }
 
 cmd_ls() {
-  local f name att
-  att="$(attached)"
+  local f name
   if [[ ! -d "$VM_VOLUMES_DIR" ]]; then
     echo "no volumes yet — kata vol new ${VM_VOLUME}"
     return 0
@@ -180,7 +136,7 @@ cmd_ls() {
     printf "  %-20s %8s %8s  %s\n" "$name" \
       "$(human_size "$(stat -c %s "$f")")" \
       "$(human_size "$(($(stat -c %b "$f") * 512))")" \
-      "$([[ "$name" == "$att" ]] && echo attached)"
+      "$(if attached "$name"; then echo "attached$(use_vm "$name" && tmp_note)"; fi)"
   done
   return 0
 }
@@ -197,10 +153,10 @@ cmd_grow() {
   [[ -e "$f" ]] || refuse "no volume '${name}'" <<EOF
 fix: kata vol ls
 EOF
-  if [[ "$(attached)" == "$name" ]]; then
-    refuse "volume '${name}' is attached to the running session" <<EOF
+  if attached "$name"; then
+    refuse "volume '${name}' is attached to a running VM" <<EOF
 qemu sizes the disk at boot; grow it while it is detached.
-fix: kata vm --stop
+fix: kata vm --stop ${name}
 EOF
   fi
   new="$(numfmt --from=iec "${size%B}")"
@@ -210,7 +166,7 @@ Growing only: shrinking would cut the filesystem off under the guest.
 EOF
   fi
   truncate -s "$new" "$f"
-  echo "[ok] volume ${name} is now $(human_size "$new"); the guest grows its fs at the next boot"
+  say "[ok] volume ${name} is now $(human_size "$new"); the guest grows its fs at the next boot"
 }
 
 cmd_rm() {
@@ -223,13 +179,13 @@ cmd_rm() {
   [[ -e "$f" ]] || refuse "no volume '${name}'" <<EOF
 fix: kata vol ls
 EOF
-  if [[ "$(attached)" == "$name" ]]; then
-    refuse "volume '${name}' is attached to the running session" <<EOF
-fix: kata vm --stop
+  if attached "$name"; then
+    refuse "volume '${name}' is attached to a running VM" <<EOF
+fix: kata vm --stop ${name}
 EOF
   fi
   rm -f "$f"
-  echo "[ok] volume ${name} deleted — logins in it stay valid server-side until revoked"
+  say "[ok] volume ${name} deleted — logins in it stay valid server-side until revoked"
 }
 
 sub="${1:-}"

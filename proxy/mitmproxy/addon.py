@@ -1,81 +1,25 @@
-"""Egress addon for the host-side mitmproxy: hostname allowlist + upstream key swap.
+"""Egress addon for the host-side mitmproxy: allowlist + upstream key swap.
 
-mitmproxy decrypts TLS (per-deployment CA baked into the guest trust store by
-build-base.sh), so everything below runs on the plaintext request, for http://
-and https:// flows alike. The host list lives in allowlist.py next to this file;
-we add that dir to sys.path so the import works regardless of mitmproxy's CWD.
+It sees the decrypted request, http:// and https:// alike. Two jobs, in order:
 
-Two jobs, in this order:
+1. POLICY (allowlist.py). The host we judge must be the host we connect to:
+   `request.host`, never `request.pretty_host`, which prefers the client's Host
+   header. A header that disagrees with the destination is refused.
+   Checks run in `requestheaders`, NEVER in `request`: a streamed body has
+   already gone upstream when `request` fires.
 
-1. POLICY (allowlist.py) — deny by default, on two axes: which hosts the active
-   profile contains, and which methods a read-only host accepts. A denial returns
-   403 and logs the host. Read that file as an exfiltration surface, not a
-   convenience list: every host on it is a channel *out* of the sandbox.
+2. KEY SWAP. The guest sends a sentinel, we put the real key in its place. ONLY
+   the exact sentinel is replaced: Claude Code, Codex and Gemini CLI send their
+   subscription tokens to these same hosts, and overwriting one would move that
+   session to metered billing, silently.
 
-   THE HOST WE JUDGE MUST BE THE HOST WE CONNECT TO. This is `request.host`, and
-   it is emphatically NOT `request.pretty_host`, which is what this addon used
-   until 2026-09-13. mitmproxy documents pretty_host as "`Request.host`, but
-   using the `Host` header as an additional (preferred) data source" — written
-   for transparent mode, where the connection knows only an IP and the header is
-   the only name available. In *regular proxy* mode the relationship inverts:
-   the destination comes from the request line (or the CONNECT authority) and
-   the `Host` header is an unverified claim by the client. So the gate audited
-   the claim and forwarded to a destination it never inspected. Demonstrated
-   from the host, against the live proxy:
-
-       curl -x $PROXY -H 'Host: pypi.org' http://127.0.0.1:18081/   → delivered
-
-   One header, and the allowlist is gone. Since this container runs with
-   --network=host, "anywhere" includes host loopback, the LAN and the tailnet —
-   and agent_isolate cannot fence that, because the socket belongs to mitmproxy
-   (uid 1000) rather than to the guest. The allowlist is the only thing there.
-
-   A claim that DISAGREES with the destination is refused outright rather than
-   quietly ignored. Deciding on request.host alone would already stop the
-   trivial case, but not this one: two names can share an IP, so a CONNECT to an
-   allowlisted host on a shared CDN carrying `Host: attacker.example` is routed
-   by the *origin* on the header we ignored. Nothing legitimate here sends a
-   mismatch — the guest has no resolver and reaches everything by name through
-   this proxy — so a mismatch is evidence, and it is logged as SPOOF.
-
-   Both hooks enforce it: `http_connect` gates the tunnel before any upstream
-   connection exists, `requestheaders` gates each request inside it. They call
-   one function, because two copies of a check are two answers waiting to diverge.
-
-   `requestheaders`, NEVER `request`: with stream_large_bodies (net-up.sh) a
-   large body is forwarded while it is read, and `request` fires only after it
-   has all gone upstream. Until 2026-10-29 every check here ran in `request`, so
-   a large POST skipped the allowlist on http:// and the read-only pins on any
-   allowed host (gate.sh D10).
-
-2. UPSTREAM KEY SWAP — real provider credentials stay on the host. net-up.sh
-   reads them from $UPSTREAM_KEYS_FILE (root-owned, 0600) and hands them to this
-   container as environment variables; the guest presents a SENTINEL instead, and
-   we substitute the real key on the way out. So a compromised sandbox can spend
-   a key but never read one.
-
-   This is all litellm was actually doing for us, minus a 30-60s cold boot, a
-   second listening port, a fake-key convention per provider and a model-name
-   mapping layer. Deleted 2026-09-11 (git log has it). What we gave up is
-   cross-provider request translation (asking Anthropic in OpenAI shape) — if
-   that is ever wanted, litellm comes back as an opt-in, not as permanent
-   infrastructure.
-
-   THE SWAP IS GATED ON THE SENTINEL AND NOTHING ELSE, and that gate is the
-   whole safety property. We only ever overwrite a credential that is literally
-   the sentinel string, so we cannot clobber the OAuth bearer tokens that Claude
-   Code, Codex and Gemini CLI send to these very same hosts. Injecting
-   unconditionally on api.anthropic.com would silently move a subscription
-   session onto a metered API key, and injecting "when no credential is present"
-   would do the same to any unauthenticated leg of an OAuth dance. Do not relax
-   this to either.
-
-   Forget to set the sentinel in the guest and you get the provider's own 401 —
-   loud, self-explanatory, and not our problem to diagnose.
+Reasoning: docs/egress.md. Tests: test_addon.py (offline), tests/gate.sh (live).
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import sys
 
@@ -89,32 +33,31 @@ from mitmproxy import ctx, http  # noqa: E402
 # value to this container so the two halves can never drift.
 SENTINEL = os.environ.get("KATA_KEY_SENTINEL") or "sk-kata"
 
+# The bridge address, ours. Everything else on its /24 is a VM, and agent_l2
+# makes sure a VM cannot pose as another address.
+HOST_IP = os.environ.get("KATA_HOST_IP") or "10.201.0.1"
+
 # host -> (env var holding the real key, how that provider carries a credential)
 #
 #   bearer     Authorization: Bearer <key>   — OpenAI-compatible, OpenRouter
 #   x-api-key  Anthropic's own header
 #   x-goog     Google's x-goog-api-key header, or a ?key= query parameter
+#   git        Authorization: token <key>, or Basic with the key as password
 #
-# Adding a provider takes three edits and all three are load-bearing: a name in
-# $UPSTREAM_API_KEYS (config.sh, so net-up.sh forwards it), an entry here, and an
-# allowlist.py entry — the allowlist runs first, so a host missing from it gets
-# 403'd long before this table is consulted.
+# A new provider also needs its name in $UPSTREAM_API_KEYS (config.sh) and its host
+# in allowlist.py.
 UPSTREAM_KEYS: dict[str, tuple[str, str]] = {
     "openrouter.ai": ("OPENROUTER_API_KEY", "bearer"),
     "api.openai.com": ("OPENAI_API_KEY", "bearer"),
     "api.anthropic.com": ("ANTHROPIC_API_KEY", "x-api-key"),
     "generativelanguage.googleapis.com": ("GEMINI_API_KEY", "x-goog"),
+    "github.com": ("GITHUB_TOKEN", "git"),
 }
 
 
 def _host_only(authority: str | None) -> str:
-    """Normalise an authority to a bare hostname: no port, no case, no root dot.
-
-    `Host` headers carry a port (`pypi.org:443`), clients vary the case, and a
-    trailing dot is a legal absolute name. All three have to be folded away
-    before comparison or the mismatch check fires on legitimate traffic — and a
-    check with false positives is a check someone disables.
-    """
+    """Bare hostname: no port, no case, no root dot. Without it every TLS request,
+    whose Host carries a port, would look like a spoof."""
     if not authority:
         return ""
     a = authority.strip().lower().rstrip(".")
@@ -125,6 +68,18 @@ def _host_only(authority: str | None) -> str:
     return a
 
 
+def _basic(auth: str) -> tuple[str, str] | None:
+    """(user, password) of a Basic Authorization header, or None."""
+    scheme, _, blob = auth.partition(" ")
+    if scheme.lower() != "basic":
+        return None
+    try:
+        user, sep, password = base64.b64decode(blob, validate=True).decode().partition(":")
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+    return (user, password) if sep else None
+
+
 def _presented(flow: http.HTTPFlow, style: str) -> str | None:
     """The credential the client actually sent, or None."""
     h = flow.request.headers
@@ -133,6 +88,12 @@ def _presented(flow: http.HTTPFlow, style: str) -> str | None:
         return auth[len("Bearer ") :] if auth.startswith("Bearer ") else None
     if style == "x-api-key":
         return h.get("x-api-key")
+    if style == "git":
+        auth = h.get("Authorization", "")
+        basic = _basic(auth)
+        if basic:
+            return basic[1]
+        return auth[len("token ") :] if auth.startswith("token ") else None
     if style == "x-goog":
         return h.get("x-goog-api-key") or flow.request.query.get("key")
     return None
@@ -145,14 +106,34 @@ def _install(flow: http.HTTPFlow, style: str, key: str) -> None:
         h["Authorization"] = f"Bearer {key}"
     elif style == "x-api-key":
         h["x-api-key"] = key
+    elif style == "git":
+        basic = _basic(h.get("Authorization", ""))
+        if basic:
+            blob = base64.b64encode(f"{basic[0]}:{key}".encode()).decode()
+            h["Authorization"] = f"Basic {blob}"
+        else:
+            h["Authorization"] = f"token {key}"
     elif style == "x-goog":
-        # Replace it wherever it came from: rewriting the header when the
-        # sentinel was in the query string would leave the sentinel in the URL
-        # and the provider would reject the request it never saw us fix.
+        # Where it came from, or the sentinel stays in the URL.
         if h.get("x-goog-api-key"):
             h["x-goog-api-key"] = key
         else:
             flow.request.query["key"] = key
+
+
+def _from_vm(flow: http.HTTPFlow) -> bool:
+    ip = flow.client_conn.peername[0]
+    return ip != HOST_IP and ip.rpartition(".")[0] == HOST_IP.rpartition(".")[0]
+
+
+def _own_push(flow: http.HTTPFlow, host: str, path: str) -> bool:
+    """A git push to github.com with the sentinel, so it leaves with our token or not
+    at all. Any other credential could belong to whoever wants the data."""
+    return (
+        host == "github.com"
+        and path.partition("?")[0].endswith("/git-receive-pack")
+        and _presented(flow, "git") == SENTINEL
+    )
 
 
 def _reject(flow: http.HTTPFlow, status: int, msg: str) -> None:
@@ -175,23 +156,13 @@ class Egress:
             return None
         if not allowed(host):
             ctx.log.warn(f"DENY  {host} {flow.request.method} {flow.request.path}")
-            # The profile is named in the body on purpose: it is the only way to
-            # read the policy the RUNNING gate is enforcing without root, which
-            # is how `kata status` reports it and how drift between
-            # config.local.sh and a container started an hour ago gets noticed.
+            # Names the profile: `kata status` reads the running policy from here.
             _reject(flow, 403, f"allowlist[{PROFILE}]: {host} not allowed")
             return None
         return host
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
-        """Gate the CONNECT tunnel itself, before an upstream connection exists.
-
-        Redundant with `requestheaders` by design. It moves the refusal one round trip
-        earlier for the only traffic shape that matters here (everything is TLS),
-        and it does not depend on how mitmproxy propagates the tunnel authority
-        into the requests inside it. Allows are not logged here — `requestheaders` logs
-        every request anyway, and one line per tunnel on top is just noise.
-        """
+        """Refuse the tunnel itself, before an upstream connection exists."""
         self._gate(flow)
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
@@ -199,20 +170,16 @@ class Egress:
         if host is None:
             return
 
-        # The method pin lives HERE and not in _gate, because http_connect's
-        # method is literally CONNECT: applying it there would refuse every TLS
-        # tunnel to a read-only host, i.e. all of them. The tunnel is a
-        # destination question, the method is a request question.
+        # Not in _gate: a tunnel's method is CONNECT, so every read-only host would
+        # be refused there.
         method, path = flow.request.method, flow.request.path or "/"
-        if not method_allowed(host, method, path):
+        if not method_allowed(host, method, path) and not _own_push(flow, host, path):
             ctx.log.warn(f"RONLY {host} {method} {path}")
             _reject(flow, 403, f"read-only: {method} {path} not allowed on {host}")
             return
         ctx.log.info(f"ALLOW {host} {method} {path}")
 
-        # Keyed on the gated destination, never on what the client claimed: the
-        # spoof above would otherwise pick the provider for us and install a real
-        # key into a request bound for a host the agent chose.
+        # Keyed on the gated destination, never on what the client claimed.
         entry = UPSTREAM_KEYS.get(host)
         if entry is None:
             return
@@ -221,18 +188,28 @@ class Egress:
             # A real credential, or none at all. Never ours to touch.
             return
 
+        if not _from_vm(flow):
+            # Any user on the host can connect here; the keys are for the VMs.
+            ctx.log.warn(f"KEYSWAP {host}: refused, the client is not a VM")
+            _reject(flow, 403, f"{env_name} is only for the VMs")
+            return
+
+        if flow.request.scheme != "https":
+            # The guest picks the scheme; the key must not cross the network in clear.
+            ctx.log.warn(f"KEYSWAP {host}: refused over {flow.request.scheme}")
+            _reject(flow, 403, f"{env_name} is only sent over https")
+            return
+
         key = os.environ.get(env_name)
         if not key:
-            # Fail here rather than forwarding the sentinel and letting the
-            # provider answer 401 — that error names the wrong problem, and the
-            # wrong problem here costs an afternoon.
+            # The provider's own 401 would name the wrong problem.
             ctx.log.warn(f"KEYSWAP {host}: sentinel sent but {env_name} unset on host")
             _reject(
                 flow,
                 502,
                 f"{env_name} is not configured on the host.\n"
                 f"Add '{env_name}=...' to the upstream keys file "
-                f"(root:root 0600), then: kata down && kata up",
+                f"(~/.config/kata/env, 0600), then: kata down && kata up",
             )
             return
 

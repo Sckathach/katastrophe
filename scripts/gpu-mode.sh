@@ -33,7 +33,7 @@ usage() {
 # --- Resolve the device + its IOMMU group ---------------------------------
 ADDR="$(gpu_addr)"
 [[ -n "$ADDR" ]] || {
-  echo "no NVIDIA GPU found (set GPU_PCI_ADDR in config.local.sh to override)"
+  echo "no NVIDIA GPU found (set GPU_PCI_ADDR in ~/.config/kata/config.sh to override)"
   exit 1
 }
 mapfile -t GROUP < <(gpu_group_devices "$ADDR") || {
@@ -53,16 +53,16 @@ done
 
 initramfs_rebuild() {
   if command -v mkinitcpio >/dev/null; then
-    echo "[*] regenerating initramfs (mkinitcpio -P)"
+    say "[*] regenerating initramfs (mkinitcpio -P)"
     mkinitcpio -P
   elif command -v dracut >/dev/null; then
-    echo "[*] regenerating initramfs (dracut --regenerate-all)"
+    say "[*] regenerating initramfs (dracut --regenerate-all)"
     dracut --force --regenerate-all
   elif command -v update-initramfs >/dev/null; then
-    echo "[*] regenerating initramfs (update-initramfs -u -k all)"
+    say "[*] regenerating initramfs (update-initramfs -u -k all)"
     update-initramfs -u -k all
   else
-    echo "[!] no known initramfs tool found — regenerate it yourself before rebooting, or vfio-pci will not load early enough to claim the card"
+    say "[!] no known initramfs tool found — regenerate it yourself before rebooting, or vfio-pci will not load early enough to claim the card"
     return 1
   fi
 }
@@ -111,7 +111,7 @@ cmd_sandbox() {
       for conn in "$card"/card*-*/status; do
         [[ -r "$conn" ]] || continue
         if [[ "$(cat "$conn")" == "connected" ]]; then
-          echo "[!] REFUSING: ${conn%/status} is connected — this GPU is driving a display."
+          say "[!] REFUSING: ${conn%/status} is connected — this GPU is driving a display."
           echo "    Handing it to VFIO would black out that output. Switch the laptop's"
           echo "    MUX/graphics mode to hybrid (iGPU drives the panel) first."
           exit 1
@@ -120,7 +120,7 @@ cmd_sandbox() {
     done
   fi
 
-  echo "[*] reserving ${GROUP[*]} (ids: $IDS) for vfio-pci"
+  say "[*] reserving ${GROUP[*]} (ids: $IDS) for vfio-pci"
 
   cat >"$VFIO_MODPROBE_CONF" <<EOF
 # Written by katastrophe scripts/gpu-mode.sh — do not edit by hand.
@@ -145,7 +145,7 @@ blacklist nvidia_modeset
 blacklist nvidia_uvm
 EOF
   chmod 0644 "$VFIO_MODPROBE_CONF"
-  echo "[+] wrote $VFIO_MODPROBE_CONF"
+  say "[+] wrote $VFIO_MODPROBE_CONF"
 
   # In the initramfs, or another driver probes the card first and owns it.
   mkdir -p "$(dirname "$VFIO_MKINITCPIO_CONF")"
@@ -156,7 +156,7 @@ EOF
 MODULES+=(vfio_pci vfio_iommu_type1 vfio)
 EOF
   chmod 0644 "$VFIO_MKINITCPIO_CONF"
-  echo "[+] wrote $VFIO_MKINITCPIO_CONF"
+  say "[+] wrote $VFIO_MKINITCPIO_CONF"
 
   initramfs_rebuild || true
 
@@ -191,7 +191,7 @@ cmd_host() {
     fi
   done
   if [[ $changed -eq 0 ]]; then
-    echo "[=] already configured for host (no drop-ins present)"
+    say "[=] already configured for host (no drop-ins present)"
   else
     initramfs_rebuild || true
   fi
@@ -220,7 +220,7 @@ cmd_vbios() {
     echo "vbios: needs root to read the ROM BAR — run 'kata gpu-mode vbios'"
     exit 1
   }
-  if [[ -e "$VM_STATE_FILE" ]]; then
+  if [[ -n "$(vm_names)" ]]; then
     echo "vbios: a VM session is running — stop it first (kata vm --stop)."
     echo "  The ROM BAR cannot be read while the guest is driving the card,"
     echo "  and poking at it mid-session is not a thing to do to a live GPU."

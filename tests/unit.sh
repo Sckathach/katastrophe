@@ -9,12 +9,13 @@
 #   W1  a storage root with the wrong owner is refused
 #   P1  state_field renders a present-and-false field as false, not as empty
 #   P2  vm.sh's write_state produces valid JSON (its failure is silenced)
-#   C1  an environment override beats config.local.sh (the contract every
+#   C1  an environment override beats ~/.config/kata/config.sh (the contract every
 #       per-run override and half of guards.sh depends on)
 #   Q1  the stripped qemu machine options are all still there
 #   Q2  both guest-booting scripts consume them, with -nodefaults -vga none
 #   Q4  the session path does not link libslirp
 #   V2  the home volume is attached as format=raw, never probed
+#   M1  one slot, hence one address, per running VM; the default volume keeps its own
 set -uo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$HERE")"
@@ -59,7 +60,7 @@ section "storage + foot-gun guards (W)"
 # mount. Ownership is the invariant; `mountpoint -q` was only a proxy for it.
 mkdir -p "${TMP}/notours"
 deny W1 "a storage root with the wrong owner is refused" "owned by|expected" -- \
-  kata_sh "SHARED_STORAGE_DIR='${TMP}/notours'; HOST_USER=kata-nobody; require_storage \"\$SHARED_STORAGE_DIR\""
+  kata_sh "VM_BASES_DIR='${TMP}/notours'; HOST_USER=kata-nobody; require_storage \"\$VM_BASES_DIR\""
 
 allow W1 "a path that is not a storage root demands nothing (positive control)" -- \
   kata_sh "require_storage '${TMP}/notours'"
@@ -85,24 +86,37 @@ is P1 "a string field survives" "32G" \
 sed -n '/^write_state() {/,/^}/p' "${ROOT}/scripts/vm.sh" >"${TMP}/write_state.sh"
 is P2 "write_state produces valid JSON" "123" \
   "$(bash -c "set -euo pipefail; VM_RUN_ROOT='${TMP}/run' VM_STATE_FILE='${TMP}/ws.json'
-     VM_BASE_NAME=b BACKING=b OVERLAY=o MEM=1G VOL_NAME=v SESSION=s RUN_DIR=r SMP=1
-     INTERNET_ENABLED=true GPU_MODE=false; source '${TMP}/write_state.sh'
+     VM_BASE_NAME=b BACKING=b OVERLAY=o MEM=1G VOL_NAME=v VM_IP=i VM_SLOT=11 SESSION=s RUN_DIR=r SMP=1
+     INTERNET_ENABLED=true GPU_MODE=false TMP_MODE=false; source '${TMP}/write_state.sh'
      write_state 123 false; jq -r .pid '${TMP}/ws.json'" 2>&1)"
+
+# M1: the slot decides a VM's address, and the address is its identity.
+mkdir -p "${TMP}/slots"
+slot() { kata_sh "VM_RUN_ROOT='${TMP}/slots'; free_slot $1 || echo full"; }
+is M1 "the default volume gets the first slot" 10 "$(slot main)"
+is M1 "another VM never gets it" 11 "$(slot task)"
+echo '{"slot":11,"pid":null}' >"${TMP}/slots/booting.json"
+echo "{\"slot\":12,\"pid\":$$}" >"${TMP}/slots/live.json"
+echo '{"slot":13,"pid":4194303}' >"${TMP}/slots/dead.json"
+is M1 "booting and live slots are taken, a dead one is free" 13 "$(slot task)"
+is M1 "the running VMs are listed" live "$(kata_sh "VM_RUN_ROOT='${TMP}/slots'; vm_names")"
+is M1 "no slot left is an error, not a duplicate" full "$(kata_sh "VM_SLOT_LAST=12; VM_RUN_ROOT='${TMP}/slots'; free_slot task || echo full")"
+deny M1 "a name that is a path is refused" "bad name" -- kata_sh "pick_vm ../x"
 
 section "config loading (C)"
 
 # C1 exists because breaking it is INVISIBLE, and it silently disabled a security
-# test for a day. config.local.sh is sourced FIRST and every line in it must be
+# test for a day. ~/.config/kata/config.sh is sourced FIRST and every line in it must be
 # `VAR="${VAR:-value}"`; a bare `VM_VOLUMES_DIR=/mnt/key` still works for normal
 # use, so nothing complains — but from then on `env VM_VOLUMES_DIR=... kata` is
 # ignored, which is what README documents as the way to override and what
 # guards.sh needs to point vm.sh at its temp volume. (It once silently disabled
 # a guard test for a day.)
 #
-# Whatever config.local.sh holds locally, the contract is the same: the
+# Whatever ~/.config/kata/config.sh holds locally, the contract is the same: the
 # environment wins. Checked on the values a test would actually override.
-for v in VM_VOLUMES_DIR VM_BASES_DIR SHARED_STORAGE_DIR PROXY_PORT ALLOWLIST_PROFILE QEMU_MACHINE_OPTS; do
-  is C1 "an env override of ${v} beats config.local.sh" "kata-probe" \
+for v in VM_VOLUMES_DIR VM_BASES_DIR PROXY_PORT ALLOWLIST_PROFILE QEMU_MACHINE_OPTS; do
+  is C1 "an env override of ${v} beats ~/.config/kata/config.sh" "kata-probe" \
     "$(env "${v}=kata-probe" bash -c "cd '${ROOT}' && source ./config.sh && printf '%s' \"\${${v}}\"")"
 done
 
