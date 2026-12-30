@@ -1,4 +1,4 @@
-# Katastrophe
+# Katastrophe - VM sandbox with GPU access and network protection
 
 ```text
                      .-*'/
